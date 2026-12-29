@@ -55,6 +55,11 @@ class DockWatcher: NSObject, NSMenuDelegate {
             _windowChooser = newValue
             _isChooserVisibleUnsafe = newValue != nil
             _chooserFrameUnsafe = newValue?.window?.frame ?? .zero
+            if newValue == nil {
+                dockHold.stop()
+            } else {
+                dockHold.start { [weak self] in self?.windowChooser?.window?.frame }
+            }
         }
     }
     
@@ -64,7 +69,8 @@ class DockWatcher: NSObject, NSMenuDelegate {
     }
     
     // Cross-thread state for event tap callback filtering (reduces MainActor dispatch overhead)
-    nonisolated(unsafe) private var _lastMouseEventTimeUnsafe: TimeInterval = 0
+    /// Limits Dock hit-testing to 20 Hz. Only touched on the main thread, where the event tap runs.
+    nonisolated(unsafe) private var _moveThrottle = TrailingThrottle(interval: 0.05)
     nonisolated(unsafe) private var _lastChooserHoverTickUnsafe: TimeInterval = 0
     nonisolated(unsafe) private var _lastEventTimeUnsafe: TimeInterval = 0
     nonisolated(unsafe) private var _isChooserVisibleUnsafe: Bool = false
@@ -74,7 +80,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
     /// `NSApplication.didChangeScreenParametersNotification`.
     nonisolated(unsafe) private var _primaryScreenHeightUnsafe: CGFloat = 0
     nonisolated(unsafe) private var _chooserFrameUnsafe: NSRect = .zero
-    nonisolated(unsafe) private var _isOverDockIconUnsafe: Bool = false
     
     // Other properties
     nonisolated(unsafe) private var eventTap: CFMachPort?
@@ -88,10 +93,9 @@ class DockWatcher: NSObject, NSMenuDelegate {
     private let touchpadClickDebounceInterval: TimeInterval = 0.15
     private var clickedApp: NSRunningApplication?
     private let dismissalMargin: CGFloat = 20.0
-    private var lastMouseMoveTime: TimeInterval = 0
     private var lastDockHitTestTime: TimeInterval = 0
     private var lastDockHitTestPoint: CGPoint = .zero
-    private var lastDockHitTestResult: (app: NSRunningApplication, url: URL, iconCenter: CGPoint)?
+    private var lastDockHitTestResult: (app: NSRunningApplication, url: URL, dockAnchor: CGPoint)?
     private var contextMenuMonitor: Any?
     private var dockMenu: NSMenu?
     private var lastClickedDockIcon: NSRunningApplication?
@@ -99,7 +103,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
     private var showingWindowChooserOnClick: Bool = false
     private var skipNextClickProcessing: Bool = false
     private let eventTimeoutInterval: TimeInterval = 15.0
-    private let mouseMoveThrottleInterval: TimeInterval = 0.08
     private let dockHitTestCacheInterval: TimeInterval = 0.08
     private let dockHitTestMinimumMovement: CGFloat = 6.0
     private let heartbeatMissesBeforeReinit: Int = 3
@@ -110,6 +113,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
     
     // Add currentApp property
     @MainActor private var currentApp: NSRunningApplication?
+    @MainActor private let dockHold = DockHold()
     @MainActor private var chooserRequestSequence: UInt64 = 0
     /// In-flight accessibility task issued for the most recent dock-hover.
     /// Cancelling it as soon as the user moves to another icon prevents the
@@ -123,33 +127,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
     
     // Add property for memory cleanup timer
     private var memoryCleanupTimer: Timer?
-    private let memoryThreshold: Double = 100.0 // MB
-    
-    // Add memory usage types
-    private struct MemoryUsage {
-        let resident: Double    // RSS (Resident Set Size)
-        let virtual: Double     // Virtual Memory Size
-        let compressed: Double  // Compressed Memory
-        
-        var total: Double {
-            // Convert all values to MB for consistency
-            let residentMB = resident
-            let compressedMB = compressed / 1024.0  // Convert from bytes to MB
-            return residentMB + compressedMB
-        }
-    }
-    
-    // Memory thresholds. The previous values (80/120/150) caused the routine
-    // cleanup to fire on virtually every 60s tick because a healthy app that
-    // captures window thumbnails and holds Accessibility caches comfortably
-    // sits at ~90-120MB. Each cleanup tossed the windows cache, so the very
-    // next dock hover had to re-query Accessibility and felt sluggish.
-    private static let memoryThresholds = (
-        warning: 250.0,    // MB - Start cleaning up (gentle)
-        critical: 400.0,   // MB - Force cleanup
-        restart: 700.0     // MB - Restart app
-    )
-    
+
     // Add memory reporting function
     @MainActor private func reportMemoryUsage() -> Double {
         let pid = ProcessInfo.processInfo.processIdentifier
@@ -163,82 +141,33 @@ class DockWatcher: NSObject, NSMenuDelegate {
         return 0.0
     }
     
-    // Add detailed memory reporting function
-    @MainActor private func reportDetailedMemoryUsage() -> MemoryUsage {
-        let pid = ProcessInfo.processInfo.processIdentifier
-        var info = proc_taskinfo()
-        let size = MemoryLayout<proc_taskinfo>.size
-        
-        let result = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(size))
-        if result != size {
-            return MemoryUsage(resident: 0, virtual: 0, compressed: 0)
-        }
-        
-        // Use static divisors
-        let mbDivisor = 1024.0 * 1024.0
-        let gbDivisor = mbDivisor * 1024.0
-        
-        // Calculate values once
-        let resident = Double(info.pti_resident_size) / mbDivisor
-        let virtual = Double(info.pti_virtual_size) / gbDivisor
-        
-        // Get compressed memory more efficiently
-        var vmStats = vm_statistics64()
-        var vmCount = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
-        
-        let hostPort = mach_host_self()
-        let vmResult: kern_return_t = withUnsafeMutablePointer(to: &vmStats) { pointer in
-            pointer.withMemoryRebound(to: integer_t.self, capacity: MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size) { pointer in
-                host_statistics64(hostPort,
-                                HOST_VM_INFO64,
-                                pointer,
-                                &vmCount)
-            }
-        }
-        
-        guard vmResult == KERN_SUCCESS else {
-            return MemoryUsage(resident: resident, virtual: virtual, compressed: 0)
-        }
-        
-        let pagesize = getpagesize()
-        let compressed = Double(vmStats.compressions) * Double(pagesize) / gbDivisor
-        
-        return MemoryUsage(resident: resident, virtual: virtual, compressed: compressed)
-    }
-    
-    // Update setupMemoryMonitoring to use detailed memory reporting
     private func setupMemoryMonitoring() {
         memoryCleanupTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                let usage = self.reportDetailedMemoryUsage()
-                
-                // Use static strings and format once
-                Logger.debug("""
-                    Memory Usage:
-                    - Resident: \(String(format: "%.1f", usage.resident))MB
-                    - Total: \(String(format: "%.1f", usage.total))MB
-                    """)
-                
-                // Use static thresholds
-                if usage.total > Self.memoryThresholds.restart {
-                    Logger.warning("Memory usage critical (\(String(format: "%.1f", usage.total))MB). Restarting app...")
-                    StatusBarController.performRestart()
-                } else if usage.total > Self.memoryThresholds.critical {
-                    Logger.warning("Memory usage high (\(String(format: "%.1f", usage.total))MB). Performing aggressive cleanup...")
-                    await self.performAggressiveCleanup()
-                } else if usage.total > Self.memoryThresholds.warning {
-                    Logger.info("Memory usage elevated (\(String(format: "%.1f", usage.total))MB). Performing routine cleanup...")
+                let usage = self.reportMemoryUsage()
+                let formattedUsage = String(format: "%.1f", usage)
+                Logger.debug("Memory usage: \(formattedUsage)MB")
+
+                switch MemoryAction(residentMB: usage) {
+                case .none:
+                    break
+                case .cleanup:
+                    Logger.info("Memory usage elevated (\(formattedUsage)MB). Performing routine cleanup...")
                     await self.cleanupResources()
+                case .aggressiveCleanup:
+                    Logger.warning("Memory usage high (\(formattedUsage)MB). Performing aggressive cleanup...")
+                    await self.performAggressiveCleanup()
+                case .restart:
+                    Logger.warning("Memory usage critical (\(formattedUsage)MB). Restarting app...")
+                    StatusBarController.performRestart()
                 }
             }
         }
     }
     
-    // Add new property for tracking menu state
-    private var lastMenuInteractionTime: TimeInterval = 0
+    private var chooserWatchdog = ChooserWatchdog()
     private var menuWatchdogTimer: Timer?
-    private let menuTimeoutInterval: TimeInterval = 30.0 // 30 seconds timeout
     
     private func startMenuWatchdog() {
         guard menuWatchdogTimer == nil else { return }
@@ -252,9 +181,11 @@ class DockWatcher: NSObject, NSMenuDelegate {
                     return
                 }
                 
-                let currentTime = ProcessInfo.processInfo.systemUptime
                 if let chooser = self.windowChooser,
-                   currentTime - self.lastMenuInteractionTime > self.menuTimeoutInterval {
+                   self.chooserWatchdog.shouldClose(
+                       at: ProcessInfo.processInfo.systemUptime,
+                       isPointerInside: self.isPointerOnChooserOrDockIcon()
+                   ) {
                     Logger.warning("Window chooser appears hung, forcing cleanup...")
                     chooser.prepareForReuse()
                     chooser.close()
@@ -273,6 +204,10 @@ class DockWatcher: NSObject, NSMenuDelegate {
     
     // Add new property to track menu blocking
     private var menuBlocked: Bool = false
+    private var dockPress = DockPressGesture()
+    /// The withheld mouse-down, handed to the Dock if it becomes a drag or long press.
+    private var withheldPress: CGEvent?
+    private static let replayMarker: Int64 = 0x444F_434B
     private var lastClickedIconApp: NSRunningApplication?
     private var rememberedFrontmostWindows: [String: RememberedFrontmostWindow] = [:]
     private var lastDockClickProcessedApp: NSRunningApplication?
@@ -336,19 +271,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
         
         // Perform main cleanup
         await cleanupResources(aggressive: true)
-
-        // Force a garbage collection cycle
-        if #available(macOS 10.15, *) {
-            await Task.yield()
-            await Task.yield()
-        }
-        
-        // If memory is still too high, restart the app
-        let currentUsage = reportMemoryUsage()
-        if currentUsage > memoryThreshold * 1.5 {
-            Logger.warning("Memory still too high after cleanup. Initiating restart...")
-            StatusBarController.performRestart()
-        }
     }
 
     @MainActor private func cleanupResources(aggressive: Bool = false) async {
@@ -536,6 +458,8 @@ class DockWatcher: NSObject, NSMenuDelegate {
         lastRightClickedDockIcon = nil
         showingWindowChooserOnClick = false
         skipNextClickProcessing = false
+        dockPress = DockPressGesture()
+        withheldPress = nil
         isMouseOverDock = false
         lastClickTime = 0
         
@@ -622,7 +546,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
         isMouseOverDock = false
         showingWindowChooserOnClick = false
         lastClickTime = 0
-        lastMouseMoveTime = 0
         currentApp = nil
         lastWindowOrder = nil
         
@@ -691,23 +614,10 @@ class DockWatcher: NSObject, NSMenuDelegate {
                         // ≈ screenHeight - 200), which silently disables
                         // this whole fast path.
                         let appKitLocation = watcher.appKitPoint(fromCGEventPoint: location)
-                        let chooserHotZone = watcher._chooserFrameUnsafe.insetBy(
-                            dx: -Constants.UI.menuDismissalMargin,
-                            dy: -Constants.UI.menuDismissalMargin
-                        )
+                        let chooserHotZone = DockService.shared.geometry.activeArea(ofChooser: watcher._chooserFrameUnsafe)
 
                         if chooserHotZone.contains(appKitLocation) {
-                            // The cursor moved off the dock onto the chooser.
-                            // We must clear the "over dock icon" flag here
-                            // because we are about to early-return and skip
-                            // processMouseMovement, which is normally where
-                            // this flag gets reset. If we leave it `true`,
-                            // the leftMouseDown/Up consume-guard further
-                            // down (`return nil` when over dock icon) will
-                            // silently drop clicks on chooser entries — the
-                            // entry hover works but clicks do nothing.
-                            watcher._isOverDockIconUnsafe = false
-
+                            Task { @MainActor in watcher.dockHold.pointerMoved() }
                             // ~60 Hz throttle for the hover path — the work
                             // itself is trivial (frame contains-check on a
                             // handful of buttons + a CALayer mutation), so
@@ -724,12 +634,22 @@ class DockWatcher: NSObject, NSMenuDelegate {
                     }
 
                     // Dock-hit-test path: heavier work, throttle to 20 Hz.
-                    if now - watcher._lastMouseEventTimeUnsafe < 0.05 {
+                    switch watcher._moveThrottle.submit(at: now) {
+                    case .process:
+                        break
+                    case .scheduleTrailing(let delay):
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                            watcher.evaluateTrailingMouseMove()
+                        }
+                        return Unmanaged.passUnretained(event)
+                    case .trailingPending:
                         return Unmanaged.passUnretained(event)
                     }
-                    watcher._lastMouseEventTimeUnsafe = now
 
+                    // Leaving the Dock area must reach processMouseMovement once,
+                    // otherwise the hover and blocked-menu state stays stale.
                     if !watcher._isChooserVisibleUnsafe,
+                       !watcher.isMouseOverDock, !watcher.menuBlocked,
                        !DockService.shared.isPointNearDockArea(location) {
                         return Unmanaged.passUnretained(event)
                     }
@@ -758,109 +678,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
                     return Unmanaged.passUnretained(event)
                 }
 
-                // For non-mouse-moved events (clicks), always dispatch
-                Task { @MainActor in
-                    watcher.updateLastEventTime()
-                    
-                    autoreleasepool {
-                        switch type {
-                        case .leftMouseDown, .rightMouseDown:
-                            if watcher.isMouseOverOpenChooser() {
-                                watcher.clickedApp = nil
-                                watcher.skipNextClickProcessing = false
-                                return
-                            }
-
-                            if let (app, _, _) = DockService.shared.findAppUnderCursor(at: location) {
-                                let isTouchpadClick = event.flags.contains(.maskSecondaryFn) || 
-                                                    event.flags.contains(.maskControl) ||
-                                                    event.getIntegerValueField(.eventSourceUserData) != 0
-                                
-                                let currentTime = ProcessInfo.processInfo.systemUptime
-                                let lastTime = isTouchpadClick ? watcher.lastTouchpadClickTime : watcher.lastClickTime
-                                let debounceInterval = isTouchpadClick ? watcher.touchpadClickDebounceInterval : watcher.clickDebounceInterval
-                                
-                                if currentTime - lastTime >= debounceInterval {
-                                    watcher.menuBlocked = true
-                                    watcher.lastClickedIconApp = app
-                                    
-                                    watcher.windowChooser?.chooserView?.thumbnailView?.hideThumbnail()
-                                    watcher.windowChooser?.close()
-                                    
-                                    Logger.debug("Blocked menu and thumbnail")
-                                    
-                                    if type == .leftMouseDown {
-                                        Logger.debug("Left mouse down - \(isTouchpadClick ? "Touchpad" : "Mouse") click")
-                                        
-                                        if isTouchpadClick {
-                                            watcher.lastTouchpadClickTime = currentTime
-                                        } else {
-                                            watcher.lastClickTime = currentTime
-                                        }
-                                        
-                                        watcher.clickedApp = app
-                                        watcher.lastClickedDockIcon = app
-                                        watcher.skipNextClickProcessing = false
-                                        watcher.showingWindowChooserOnClick = false
-                                    }
-                                } else {
-                                    Logger.debug("Ignoring \(isTouchpadClick ? "touchpad" : "mouse") click - too soon after previous (\(currentTime - lastTime)s)")
-                                    watcher.skipNextClickProcessing = true
-                                }
-                            }
-                        case .leftMouseUp:
-                            if watcher.isMouseOverOpenChooser() {
-                                watcher.clickedApp = nil
-                                watcher.showingWindowChooserOnClick = false
-                                watcher.menuBlocked = false
-                                watcher.lastClickedIconApp = nil
-                                return
-                            }
-
-                            if let app = watcher.clickedApp {
-                                if watcher.processDockIconClick(app: app) {
-                                    if !watcher.showingWindowChooserOnClick {
-                                        watcher.windowChooser?.refreshMenu()
-                                    }
-                                    watcher.clickedApp = nil
-                                }
-                                watcher.showingWindowChooserOnClick = false
-                            }
-                            watcher.clickedApp = nil
-                            watcher.menuBlocked = false
-                            watcher.lastClickedIconApp = nil
-                            watcher.processMouseMovement(at: location)
-                        case .rightMouseUp:
-                            let showWork = DispatchWorkItem { [weak watcher] in
-                                Task { @MainActor in
-                                    guard let watcher = watcher else { return }
-                                    watcher.isMouseOverDock = false
-                                    
-                                    if let chooser = watcher.windowChooser,
-                                       let app = watcher.lastHoveredApp,
-                                       let (hoveredApp, _, iconCenter) = DockService.shared.findAppUnderCursor(at: NSEvent.mouseLocation) {
-                                        if hoveredApp == app {
-                                            chooser.updatePosition(iconCenter)
-                                            chooser.window?.makeKeyAndOrderFront(nil)
-                                        }
-                                    }
-                                }
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: showWork)
-                        default:
-                            break
-                        }
-                    }
-                }
-                
-                // Consume left clicks on dock icons so the dock doesn't
-                // activate the app (which would bring ALL windows forward).
-                // Our processDockIconClick handles activation instead.
-                if (type == .leftMouseDown || type == .leftMouseUp) && watcher._isOverDockIconUnsafe {
-                    return nil
-                }
-
-                return Unmanaged.passUnretained(event)
+                return watcher.handleButtonEvent(type, event, proxy: proxy) ? nil : Unmanaged.passUnretained(event)
             }
         }
         
@@ -893,6 +711,137 @@ class DockWatcher: NSObject, NSMenuDelegate {
         }
     }
     
+    /// Runs synchronously in the event tap. Returns true to withhold the event from
+    /// the Dock, which would otherwise bring all windows of the app forward.
+    private func handleButtonEvent(_ type: CGEventType, _ event: CGEvent, proxy: CGEventTapProxy) -> Bool {
+        guard event.getIntegerValueField(.eventSourceUserData) != Self.replayMarker else { return false }
+        updateLastEventTime()
+        let location = event.location
+
+        switch type {
+        case .leftMouseDown, .rightMouseDown:
+            // Hit-test the press itself: the throttled hover state can be outdated.
+            let isOverChooser = isMouseOverOpenChooser()
+            let app = isOverChooser ? nil : DockService.shared.findAppUnderCursor(at: location)?.app
+            var isWithheld = false
+            if type == .leftMouseDown {
+                isWithheld = dockPress.begin(at: location, isOnAppIcon: app != nil, modifiers: event.flags)
+                withheldPress = isWithheld ? event.copy() : nil
+                if isWithheld { handOverLongPress(pressID: dockPress.pressID) }
+            }
+            let isTouchpadClick = event.flags.contains(.maskSecondaryFn) ||
+                                event.getIntegerValueField(.eventSourceUserData) != 0
+            Task {
+                if isOverChooser {
+                    clickedApp = nil
+                    skipNextClickProcessing = false
+                } else if let app {
+                    dockIconPressed(app, isOurClick: isWithheld, isTouchpadClick: isTouchpadClick)
+                }
+            }
+            return isWithheld
+        case .leftMouseDragged:
+            if dockPress.drag(to: location) {
+                // Posted ahead of this drag event and not seen by this tap again.
+                withheldPress?.tapPostEvent(proxy)
+                withheldPress = nil
+            }
+            return false
+        case .leftMouseUp:
+            let release = dockPress.end()
+            withheldPress = nil
+            Task { leftMouseReleased(release, at: location) }
+            return release == .click
+        case .rightMouseUp:
+            rightMouseReleased()
+            return false
+        default:
+            return false
+        }
+    }
+
+    private func handOverLongPress(pressID: Int) {
+        Task {
+            try? await Task.sleep(for: DockPressGesture.longPressDelay)
+            // The mouse-up is lost if macOS disabled the tap meanwhile. Never
+            // replay a press whose button is no longer down.
+            guard CGEventSource.buttonState(.hidSystemState, button: .left),
+                  dockPress.hold(pressID: pressID), let press = withheldPress else { return }
+            withheldPress = nil
+            press.setIntegerValueField(.eventSourceUserData, value: Self.replayMarker)
+            press.post(tap: .cgSessionEventTap)
+        }
+    }
+
+    private func dockIconPressed(_ app: NSRunningApplication, isOurClick: Bool, isTouchpadClick: Bool) {
+        let currentTime = ProcessInfo.processInfo.systemUptime
+        let lastTime = isTouchpadClick ? lastTouchpadClickTime : lastClickTime
+        let debounceInterval = isTouchpadClick ? touchpadClickDebounceInterval : clickDebounceInterval
+
+        guard currentTime - lastTime >= debounceInterval else {
+            Logger.debug("Ignoring \(isTouchpadClick ? "touchpad" : "mouse") click - too soon after previous (\(currentTime - lastTime)s)")
+            skipNextClickProcessing = true
+            return
+        }
+
+        menuBlocked = true
+        lastClickedIconApp = app
+        windowChooser?.chooserView?.thumbnailView?.hideThumbnail()
+        windowChooser?.close()
+
+        guard isOurClick else { return }
+        if isTouchpadClick {
+            lastTouchpadClickTime = currentTime
+        } else {
+            lastClickTime = currentTime
+        }
+        clickedApp = app
+        lastClickedDockIcon = app
+        skipNextClickProcessing = false
+        showingWindowChooserOnClick = false
+    }
+
+    private func leftMouseReleased(_ release: DockPressGesture.Release, at location: CGPoint) {
+        // The Dock may be showing its menu now; keep the chooser blocked until the
+        // pointer leaves the icon, as after a right click.
+        if release == .ownedByDock {
+            clickedApp = nil
+            return
+        }
+
+        if isMouseOverOpenChooser() {
+            clickedApp = nil
+            showingWindowChooserOnClick = false
+            menuBlocked = false
+            lastClickedIconApp = nil
+            return
+        }
+
+        if let app = clickedApp, processDockIconClick(app: app), !showingWindowChooserOnClick {
+            windowChooser?.refreshMenu()
+        }
+        showingWindowChooserOnClick = false
+        clickedApp = nil
+        menuBlocked = false
+        lastClickedIconApp = nil
+        processMouseMovement(at: location)
+    }
+
+    private func rightMouseReleased() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self else { return }
+            isMouseOverDock = false
+
+            if let chooser = windowChooser,
+               let app = lastHoveredApp,
+               let (hoveredApp, _, dockAnchor) = DockService.shared.findAppUnderMouse(),
+               hoveredApp == app {
+                chooser.updatePosition(dockAnchor)
+                chooser.window?.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
     // Add cleanup method for event tap resources
     private nonisolated func cleanupEventTap() {
         autoreleasepool {
@@ -942,21 +891,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
                 }
             }
         }
-        
-        // Fix the app termination notification handler
-        NotificationCenter.default.addObserver(
-            forName: NSWorkspace.didTerminateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { notification in
-            // Capture the app reference outside the Task
-            if let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
-                // Create a new task with the captured value
-                Task { @MainActor in
-                    AccessibilityService.shared.clearWindowStates(for: app)
-                }
-            }
-        }
     }
     
     @MainActor
@@ -978,17 +912,10 @@ class DockWatcher: NSObject, NSMenuDelegate {
             existingChooser.window?.makeKeyAndOrderFront(nil)
             _chooserFrameUnsafe = existingChooser.window?.frame ?? .zero
             currentApp = app
-            lastMenuInteractionTime = ProcessInfo.processInfo.systemUptime
+            chooserWatchdog.noteInteraction(at: ProcessInfo.processInfo.systemUptime)
             return
         }
 
-        if let _ = windowChooser,
-           ProcessInfo.processInfo.systemUptime - lastMenuInteractionTime > menuTimeoutInterval {
-            Logger.warning("Forcing cleanup of potentially hung window chooser")
-            Logger.perf("chooser", "force cleanup due to watchdog timeout")
-            forceCleanupWindowChooser()
-        }
-        
         if let existingChooser = windowChooser,
             existingChooser.window != nil {
             Logger.perf("chooser", "closing existing chooser before replacement")
@@ -1035,18 +962,23 @@ class DockWatcher: NSObject, NSMenuDelegate {
         chooser.window?.makeKeyAndOrderFront(nil)
         _chooserFrameUnsafe = chooser.window?.frame ?? .zero
 
-        lastMenuInteractionTime = ProcessInfo.processInfo.systemUptime
+        chooserWatchdog.noteInteraction(at: ProcessInfo.processInfo.systemUptime)
         startMenuWatchdog()
     }
     
+    /// A resting mouse sends no more events, so the place where it stopped is evaluated once more.
+    @MainActor private func evaluateTrailingMouseMove() {
+        _moveThrottle.trailingFired(at: ProcessInfo.processInfo.systemUptime)
+        guard let location = CGEvent(source: nil)?.location,
+              _isChooserVisibleUnsafe || isMouseOverDock || menuBlocked
+                || DockService.shared.isPointNearDockArea(location) else { return }
+        lastDockHitTestTime = 0
+        processMouseMovement(at: location)
+    }
+
     @MainActor private func processMouseMovement(at point: CGPoint) {
-        // Throttle updates to reduce continuous accessibility hit-testing.
         let currentTime = ProcessInfo.processInfo.systemUptime
-        if currentTime - lastMouseMoveTime < mouseMoveThrottleInterval {
-            return
-        }
-        lastMouseMoveTime = currentTime
-        lastMenuInteractionTime = currentTime
+        chooserWatchdog.noteInteraction(at: currentTime)
 
         let mouseLocation = NSEvent.mouseLocation
         let chooserFrame: NSRect? = {
@@ -1060,13 +992,11 @@ class DockWatcher: NSObject, NSMenuDelegate {
             return nil
         }()
         let isOverChooserArea = chooserFrame.map { frame in
-            frame.insetBy(dx: -Constants.UI.menuDismissalMargin,
-                          dy: -Constants.UI.menuDismissalMargin).contains(mouseLocation)
+            DockService.shared.geometry.activeArea(ofChooser: frame).contains(mouseLocation)
         } ?? false
 
         // Avoid expensive Dock hit-tests while the pointer is moving inside the chooser.
         if isOverChooserArea {
-            _isOverDockIconUnsafe = false
             updateHistoryTracking(mouseLocation: mouseLocation)
             return
         }
@@ -1088,12 +1018,12 @@ class DockWatcher: NSObject, NSMenuDelegate {
         let isOverDock = dockCheckResult != nil
         
         if isOverDock {
-            guard let (app, _, iconCenter) = dockCheckResult else { return }
+            guard let (app, _, dockAnchor) = dockCheckResult else { return }
+            dockHold.iconPoint = point
             
             // Update state once
             lastDockAccessTime = ProcessInfo.processInfo.systemUptime
             isMouseOverDock = true
-            _isOverDockIconUnsafe = true
             cleanupTimer?.invalidate()
             
             // Check if windows need reloading using cached values
@@ -1140,12 +1070,12 @@ class DockWatcher: NSObject, NSMenuDelegate {
                         if self.windowChooser == nil {
                             if !windows.isEmpty {
                                 Logger.debug("Creating new window chooser for \(app.isActive ? "active" : "hidden") app")
-                                self.displayWindowSelector(for: app, at: iconCenter, windows: windows)
+                                self.displayWindowSelector(for: app, at: dockAnchor, windows: windows)
                             }
                         } else if !windows.isEmpty {
                             autoreleasepool {
                                 Logger.debug("Updating existing chooser for \(app.isActive ? "active" : "hidden") app")
-                                self.displayWindowSelector(for: app, at: iconCenter, windows: windows)
+                                self.displayWindowSelector(for: app, at: dockAnchor, windows: windows)
                             }
                         }
 
@@ -1161,19 +1091,19 @@ class DockWatcher: NSObject, NSMenuDelegate {
                 }
             } /*else if app != lastHoveredApp {
                 // Only update position for different app
-                if let (_, _, iconCenter) = dockCheckResult {
+                if let (_, _, dockAnchor) = dockCheckResult {
                     if !app.isActive && windowChooser == nil {
                         // For hidden apps, always create a new chooser
                         Logger.debug("Creating new chooser for hidden app on hover")
                         Task {
                             let windows = await AccessibilityService.shared.listApplicationWindows(for: app)
                             if !windows.isEmpty {
-                                displayWindowSelector(for: app, at: iconCenter, windows: windows)
+                                displayWindowSelector(for: app, at: dockAnchor, windows: windows)
                             }
                         }
                     } else {
                         autoreleasepool {
-                            windowChooser?.updatePosition(iconCenter)
+                            windowChooser?.updatePosition(dockAnchor)
                             windowChooser?.window?.makeKeyAndOrderFront(nil)
                         }
                     }
@@ -1188,7 +1118,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
                     "mouse outside chooser+dock point=(\(Int(mouseLocation.x)),\(Int(mouseLocation.y))) chooserFrame=\(chooserFrame.map(NSStringFromRect) ?? "nil")"
                 )
                 isMouseOverDock = false
-                _isOverDockIconUnsafe = false
                 lastHoveredApp = nil
                 lastProcessedApp = nil
                 lastProcessedWindows = nil
@@ -1204,6 +1133,11 @@ class DockWatcher: NSObject, NSMenuDelegate {
     }
     
     @MainActor private func dismissChooserAndThumbnail() {
+        // Also without a chooser: a window list that arrives after the pointer left the Dock must not open one.
+        inflightChooserTask?.cancel()
+        inflightChooserTask = nil
+        chooserRequestSequence &+= 1
+
         guard windowChooser != nil else { return }
         Logger.perf(
             "chooser",
@@ -1212,11 +1146,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
         
         cleanupTimer?.invalidate()
         cleanupTimer = nil
-
-        // Drop any in-flight chooser request so its eventual MainActor.run
-        // continuation cannot resurrect a chooser we just dismissed.
-        inflightChooserTask?.cancel()
-        inflightChooserTask = nil
 
         windowChooser?.chooserView?.thumbnailView?.hideThumbnail(removePanel: true)
         windowChooser?.chooserView?.thumbnailView?.cleanup()
@@ -1565,7 +1494,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
                         Task { @MainActor [weak self] in
                             guard let self = self,
-                                  let (_, _, iconCenter) = DockService.shared.findAppUnderCursor(at: NSEvent.mouseLocation) else {
+                                  let (_, _, dockAnchor) = DockService.shared.findAppUnderMouse() else {
                                 return
                             }
                             
@@ -1573,12 +1502,12 @@ class DockWatcher: NSObject, NSMenuDelegate {
                             let updatedWindows = AccessibilityService.shared.listApplicationWindows(for: app)
                             if !updatedWindows.isEmpty {
                                 if let existingChooser = self.windowChooser {
-                                    existingChooser.updateWindows(updatedWindows, for: app, at: iconCenter)
-                                    existingChooser.updatePosition(iconCenter)
+                                    existingChooser.updateWindows(updatedWindows, for: app, at: dockAnchor)
+                                    existingChooser.updatePosition(dockAnchor)
                                     existingChooser.window?.makeKeyAndOrderFront(nil)
                                 } else if self.isMouseOverDock {
                                     // Create new chooser if mouse is still over dock
-                                    self.displayWindowSelector(for: app, at: iconCenter, windows: updatedWindows)
+                                    self.displayWindowSelector(for: app, at: dockAnchor, windows: updatedWindows)
                                 }
                             }
                         }
@@ -1642,21 +1571,23 @@ class DockWatcher: NSObject, NSMenuDelegate {
         }
     }
 
+    private func isPointerOnChooserOrDockIcon() -> Bool {
+        if isMouseOverOpenChooser() { return true }
+        return DockService.shared.findAppUnderMouse() != nil
+    }
+
     @MainActor private func isMouseOverOpenChooser() -> Bool {
         guard let chooserFrame = windowChooser?.window?.frame else {
             return false
         }
 
-        return chooserFrame.insetBy(
-            dx: -Constants.UI.menuDismissalMargin,
-            dy: -Constants.UI.menuDismissalMargin
-        ).contains(NSEvent.mouseLocation)
+        return DockService.shared.geometry.activeArea(ofChooser: chooserFrame).contains(NSEvent.mouseLocation)
     }
 
     @MainActor private func cachedDockHitTest(
         at point: CGPoint,
         now: TimeInterval
-    ) -> (app: NSRunningApplication, url: URL, iconCenter: CGPoint)? {
+    ) -> (app: NSRunningApplication, url: URL, dockAnchor: CGPoint)? {
         let deltaX = point.x - lastDockHitTestPoint.x
         let deltaY = point.y - lastDockHitTestPoint.y
         let movement = hypot(deltaX, deltaY)
@@ -1734,29 +1665,17 @@ class DockWatcher: NSObject, NSMenuDelegate {
     
     /// Called from processMouseMovement to handle history menu triggering event-driven
     /// instead of polling with a continuous timer.
+    private static let historyEdgeDistance: CGFloat = 5
+
     private func updateHistoryTracking(mouseLocation: NSPoint) {
         guard let mouseScreen = DockService.shared.getScreenContainingPoint(mouseLocation) else {
             stopHistoryTracking()
             return
         }
         
-        let orientation = DockService.shared.getDockOrientation()
-        let edgeThreshold: CGFloat = 5
-        var isNearDockEdge = false
-        
-        switch orientation {
-        case "bottom":
-            let mouseDistanceFromBottom = mouseLocation.y - mouseScreen.frame.minY
-            isNearDockEdge = mouseDistanceFromBottom <= edgeThreshold
-        case "left":
-            isNearDockEdge = mouseLocation.x - mouseScreen.frame.minX <= edgeThreshold
-        case "right":
-            isNearDockEdge = mouseScreen.frame.maxX - mouseLocation.x <= edgeThreshold
-        default:
-            let mouseDistanceFromBottom = mouseLocation.y - mouseScreen.frame.minY
-            isNearDockEdge = mouseDistanceFromBottom <= edgeThreshold
-        }
-        
+        let isNearDockEdge = DockService.shared.geometry
+            .distance(of: mouseLocation, fromEdgeOf: mouseScreen.frame) <= Self.historyEdgeDistance
+
         if isNearDockEdge {
             if mouseNearBottomSince == nil {
                 mouseNearBottomSince = ProcessInfo.processInfo.systemUptime
@@ -1789,10 +1708,19 @@ class DockWatcher: NSObject, NSMenuDelegate {
             handleMultipleDisplays()
         }
         
+        // Get the screen containing the mouse cursor
+        guard let mouseScreen = DockService.shared.getScreenContainingPoint(mouseLocation) else {
+            Logger.debug("Mouse not on any screen")
+            mouseNearBottomSince = nil
+            return
+        }
+        let geometry = DockService.shared.geometry
+        let edgeDistance = geometry.distance(of: mouseLocation, fromEdgeOf: mouseScreen.frame)
+
         // Only check window chooser's window visibility
         if let chooserWindow = windowChooser?.window, chooserWindow.isVisible {
-            // Close only if mouse is not near bottom AND not over the menu
-            if mouseLocation.y > 2 && !chooserWindow.frame.contains(mouseLocation) && !isMouseOverDock {
+            // Close only if mouse is not at the Dock edge AND not over the menu
+            if edgeDistance > 2 && !chooserWindow.frame.contains(mouseLocation) && !isMouseOverDock {
                 Logger.debug("  - Mouse moved away (not near dock or menu), closing window chooser")
                 windowChooser?.chooserView?.thumbnailView?.hideThumbnail()
                 windowChooser?.close()
@@ -1801,21 +1729,8 @@ class DockWatcher: NSObject, NSMenuDelegate {
             mouseNearBottomSince = nil  // Reset timer when menu is visible
             return
         }
-        
-        // Get the screen containing the mouse cursor
-        guard let mouseScreen = DockService.shared.getScreenContainingPoint(mouseLocation) else {
-            Logger.debug("Mouse not on any screen")
-            mouseNearBottomSince = nil
-            return
-        }
 
-        // In macOS, the origin (0,0) is at the bottom-left corner of the screen
-        // Calculate distance from top by subtracting y from screen height
-        let mouseDistanceFromTop = mouseScreen.frame.height - (mouseLocation.y - mouseScreen.frame.minY)
-
-        // Check if mouse is near the bottom edge of the current screen
-        if (mouseDistanceFromTop < (mouseScreen.frame.height - 5)) {
-            //Logger.debug("Mouse is not near bottom of screen, not showing history menu")
+        guard edgeDistance <= Self.historyEdgeDistance else {
             mouseNearBottomSince = nil
             return
         }
@@ -1826,8 +1741,9 @@ class DockWatcher: NSObject, NSMenuDelegate {
         // Check if dock is on the same screen as the mouse cursor
         let isOnDockScreen = (mouseScreen == dockScreen)
         
-        // If displays have separate spaces, we should allow history menu on any screen
-        let shouldAllowOnThisScreen = isOnDockScreen || NSScreen.displaysHaveSeparateSpaces
+        // With separate spaces a Dock at the bottom can appear on any screen
+        let shouldAllowOnThisScreen = isOnDockScreen ||
+            (geometry.edge == .bottom && NSScreen.displaysHaveSeparateSpaces)
         
         if !shouldAllowOnThisScreen {
             Logger.debug("Mouse not on dock screen and displays don't have separate spaces")
@@ -1845,45 +1761,27 @@ class DockWatcher: NSObject, NSMenuDelegate {
         }
         
         // Check if dock is set to autohide in preferences - do not show history menu if autohide is enabled
-        let isAutohideEnabled = isDockAutohidden()
+        let isAutohideEnabled = DockService.shared.isDockAutohidden
         if isAutohideEnabled {
             Logger.debug("Dock autohide is enabled, not showing history menu")
             mouseNearBottomSince = nil
             return
         }
         
-        // Get dock orientation
-        let orientation = DockService.shared.getDockOrientation()
-        
-        // Check if mouse is near the dock edge based on orientation
-        var isNearDockEdge = false
-        
-        if orientation == "bottom" {
-            // For bottom dock, check if mouse is at bottom of screen
-            isNearDockEdge = mouseDistanceFromTop >= (mouseScreen.frame.height - 5)
-        } else if orientation == "left" {
-            // For left dock, check if mouse is at left edge of screen
-            isNearDockEdge = mouseLocation.x <= 5
-        } else if orientation == "right" {
-            // For right dock, check if mouse is at right edge of screen
-            isNearDockEdge = mouseLocation.x >= (mouseScreen.frame.width - 5)
-        }
-        
         // Log all conditions
         Logger.debug("""
             History menu conditions:
-            - Distance from top: \(mouseDistanceFromTop)
+            - Distance from Dock edge: \(edgeDistance)
             - On dock screen: \(isOnDockScreen)
             - Displays have separate spaces: \(NSScreen.displaysHaveSeparateSpaces)
             - Should allow on this screen: \(shouldAllowOnThisScreen)
             - Dock autohide enabled: \(isAutohideEnabled)
             - Dock running: \(isDockRunning)
-            - Dock orientation: \(orientation)
-            - Near dock edge: \(isNearDockEdge)
+            - Dock edge: \(geometry.edge)
         """)
         
         // Simplified check: just ensure mouse is near dock edge and on appropriate screen
-        if isNearDockEdge && shouldAllowOnThisScreen && isDockRunning {
+        if shouldAllowOnThisScreen && isDockRunning {
             // Start tracking time if not already tracking
             if mouseNearBottomSince == nil {
                 mouseNearBottomSince = currentTime
@@ -1904,70 +1802,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
                 mouseNearBottomSince = nil
             }
         }
-    }
-    
-    // Check if the dock is autohidden
-    private func isDockAutohidden() -> Bool {
-        let defaults = UserDefaults(suiteName: "com.apple.dock")
-        return defaults?.bool(forKey: "autohide") ?? false
-    }
-    
-    // Simplified check for dock visibility
-    private func isSimplifiedDockVisible() -> Bool {
-        // Get the dock process
-        guard let dockProcess = DockService.shared.findDockProcess() else {
-            return false
-        }
-        
-        // For debugging, just assume dock is visible if process is running
-        return true
-    }
-    
-    // Original more complex check
-    private func isDockVisible() -> Bool {
-        // Get the dock process
-        guard let dockProcess = DockService.shared.findDockProcess() else {
-            return false
-        }
-        
-        // Get the dock element
-        let dockElement = AXUIElementCreateApplication(dockProcess.processIdentifier)
-        
-        // Get dock position and size
-        var position: CFTypeRef?
-        var size: CFTypeRef?
-        
-        guard AXUIElementCopyAttributeValue(dockElement, kAXPositionAttribute as CFString, &position) == .success,
-              AXUIElementCopyAttributeValue(dockElement, kAXSizeAttribute as CFString, &size) == .success,
-              let positionRef = position,
-              let sizeRef = size,
-              CFGetTypeID(positionRef) == AXValueGetTypeID(),
-              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
-            return false
-        }
-        
-        var point = CGPoint.zero
-        var dockSize = CGSize.zero
-        
-        // Get the position and size values
-        AXValueGetValue(positionRef as! AXValue, .cgPoint, &point)
-        AXValueGetValue(sizeRef as! AXValue, .cgSize, &dockSize)
-        
-        // Check if dock has a reasonable size (not hidden)
-        let orientation = DockService.shared.getDockOrientation()
-        
-        if orientation == "bottom" {
-            // For bottom dock, check height
-            return dockSize.height > 10
-        } else if orientation == "left" {
-            // For left dock, check width
-            return dockSize.width > 10
-        } else if orientation == "right" {
-            // For right dock, check width
-            return dockSize.width > 10
-        }
-        
-        return false
     }
     
     private func showHistoryMenu(at mouseLocation: NSPoint) {
@@ -1998,7 +1832,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
         
         // Position based on dock orientation
         if let window = controller.window {
-            let orientation = DockService.shared.getDockOrientation()
+            let geometry = DockService.shared.geometry
             
             // Get the screen containing the mouse cursor
             let screenWithMouse = DockService.shared.getScreenContainingPoint(mouseLocation) ?? NSScreen.main ?? NSScreen.screens.first!
@@ -2009,31 +1843,9 @@ class DockWatcher: NSObject, NSMenuDelegate {
                 ? screenWithMouse 
                 : (DockService.shared.getScreenWithDock() ?? NSScreen.main ?? NSScreen.screens.first!)
             
-            switch orientation {
-            case "bottom":
-                // Position at bottom of screen at mouse x position
-                let xPos = mouseLocation.x - window.frame.width / 2  // Center on mouse x position
-                let yPos: CGFloat = screenToUse.frame.minY  // Bottom of screen
-                window.setFrameOrigin(NSPoint(x: xPos, y: yPos))
-                
-            case "left":
-                // Position at left of screen at mouse y position
-                let xPos: CGFloat = screenToUse.frame.minX  // Left edge of screen
-                let yPos = mouseLocation.y - window.frame.height / 2  // Center on mouse y position
-                window.setFrameOrigin(NSPoint(x: xPos, y: yPos))
-                
-            case "right":
-                // Position at right of screen at mouse y position
-                let xPos = screenToUse.frame.maxX - window.frame.width  // Right edge of screen
-                let yPos = mouseLocation.y - window.frame.height / 2  // Center on mouse y position
-                window.setFrameOrigin(NSPoint(x: xPos, y: yPos))
-                
-            default:
-                // Default to bottom positioning
-                let xPos = mouseLocation.x - window.frame.width / 2  // Center on mouse x position
-                let yPos: CGFloat = screenToUse.frame.minY  // Bottom of screen
-                window.setFrameOrigin(NSPoint(x: xPos, y: yPos))
-            }
+            let anchor = geometry.edgePoint(near: mouseLocation, on: screenToUse.frame)
+            window.setFrame(geometry.chooserFrame(size: window.frame.size, anchor: anchor, within: screenToUse.frame),
+                            display: true)
             
             // Configure window
             window.level = NSScreen.displaysHaveSeparateSpaces 
@@ -2042,7 +1854,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
             window.collectionBehavior = NSWindow.CollectionBehavior([.transient, .canJoinAllSpaces])
             
             // Log position for debugging
-            Logger.debug("Positioned history menu at \(window.frame.origin) with orientation \(orientation) on screen \(screenToUse)")
+            Logger.debug("Positioned history menu at \(window.frame.origin) at the \(geometry.edge) edge of screen \(screenToUse)")
         }
         
         // Store and show the controller

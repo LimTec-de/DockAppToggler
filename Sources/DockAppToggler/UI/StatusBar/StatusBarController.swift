@@ -220,7 +220,7 @@ class StatusBarController: NSObject, NSMenuDelegate {
         let separator = statusBar.statusItem(withLength: 0)
         separator.autosaveName = Self.alwaysHiddenSeparatorAutosaveName
         separator.behavior = NSStatusItem.Behavior()
-        separator.button?.image = makeTrayBoundarySeparatorImage(collapsed: isTrayLimitCollapsed)
+        separator.button?.image = isEditingAlwaysHiddenTraySection ? makeTrayBoundarySeparatorImage(collapsed: isTrayLimitCollapsed) : nil
         separator.button?.setAccessibilityIdentifier(Self.alwaysHiddenSeparatorAutosaveName)
         configureStatusButtonTooltip(separator.button, text: "Dauerhaft versteckte Tray-Icons")
         separator.isVisible = true
@@ -262,7 +262,13 @@ class StatusBarController: NSObject, NSMenuDelegate {
     private func updateTrayBoundarySeparatorAppearance() {
         trayBoundarySeparatorItem?.button?.image = makeTrayBoundarySeparatorImage(collapsed: isTrayLimitCollapsed)
         configureStatusButtonTooltip(trayBoundarySeparatorItem?.button, text: trayBoundarySeparatorToolTip)
-        alwaysHiddenSeparatorItem?.button?.image = makeTrayBoundarySeparatorImage(collapsed: isTrayLimitCollapsed)
+        alwaysHiddenSeparatorItem?.button?.image = isEditingAlwaysHiddenTraySection
+            ? makeTrayBoundarySeparatorImage(collapsed: isTrayLimitCollapsed) : nil
+        if nativeTrayController != nil {
+            // Keep the zero-width item registered so AX retains the section's
+            // position; only editing gives it a visible symbol and width.
+            alwaysHiddenSeparatorItem?.length = isEditingAlwaysHiddenTraySection ? alwaysHiddenEditLength : 0
+        }
         updateInternalTrayTooltipTargetsSoon()
     }
 
@@ -447,6 +453,10 @@ class StatusBarController: NSObject, NSMenuDelegate {
 
     private func toggleTrayIconsFromBoundary() {
         guard isTrayLimitEnabled else { return }
+        if let nativeTrayController {
+            nativeTrayController.toggleFromBoundary()
+            return
+        }
         if isTrayLimitCollapsed {
             expandTrayIcons()
         } else {
@@ -554,11 +564,12 @@ class StatusBarController: NSObject, NSMenuDelegate {
 
     private func updateTrayIconLimiter() {
         if let nativeTrayController {
+            isEditingAlwaysHiddenTraySection = false
             nativeTrayController.stop()
             trayLimitSeparatorItem?.length = 0
             trayLimitSeparatorItem?.isVisible = false
             trayBoundarySeparatorItem?.length = isTrayLimitEnabled ? Self.boundaryStatusItemLength : 0
-            alwaysHiddenSeparatorItem?.length = isTrayLimitEnabled && isAlwaysHiddenTraySectionEnabled ? alwaysHiddenEditLength : 0
+            alwaysHiddenSeparatorItem?.length = 0
             if isTrayLimitEnabled {
                 nativeTrayController.set(collapsed: true, editing: false, alwaysHidden: isAlwaysHiddenTraySectionEnabled)
             }
@@ -726,6 +737,10 @@ class StatusBarController: NSObject, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         menu.appearance = NSAppearance(named: .aqua)
+        if AppPermissionRequester.isSetupPending {
+            menu.addItem(makeMenuItem(title: "Berechtigungen einrichten…", action: #selector(resumePermissionSetup)))
+            menu.addItem(.separator())
+        }
         if nativeTrayController?.errorMessage != nil {
             menu.addItem(makeMenuItem(title: "Problem mit Menüleisten-Icons…", action: #selector(showTrayIconError)))
             menu.addItem(.separator())
@@ -800,6 +815,10 @@ class StatusBarController: NSObject, NSMenuDelegate {
             object: nil,
             userInfo: ["isOpen": false]
         )
+    }
+
+    @objc private func resumePermissionSetup() {
+        AppPermissionRequester.resumeSetup()
     }
 
     @objc private func enableTrayLimitFromStatusMenu() {

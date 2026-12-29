@@ -1,6 +1,20 @@
 import AppKit
 import Carbon
 
+// MARK: - Live Dock settings
+
+// The preferences of com.apple.dock can lag behind for minutes after a change.
+@_silgen_name("CoreDockGetAutoHideEnabled")
+private func CoreDockGetAutoHideEnabled() -> Bool
+@_silgen_name("CoreDockGetTileSize")
+private func CoreDockGetTileSize() -> Float
+@_silgen_name("CoreDockIsMagnificationEnabled")
+private func CoreDockIsMagnificationEnabled() -> Bool
+@_silgen_name("CoreDockGetMagnificationSize")
+private func CoreDockGetMagnificationSize() -> Float
+@_silgen_name("CoreDockGetOrientationAndPinning")
+private func CoreDockGetOrientationAndPinning(_ orientation: UnsafeMutablePointer<Int32>, _ pinning: UnsafeMutablePointer<Int32>)
+
 // MARK: - Dock Service
 
 @MainActor
@@ -12,30 +26,46 @@ class DockService {
     
     private let timeout: TimeInterval = 3.0 // 3 second timeout
     
-    func getDockMagnificationSize() -> CGFloat {
-        let defaults = UserDefaults.init(suiteName: "com.apple.dock")
-        let magnificationEnabled = defaults?.bool(forKey: "magnification") ?? false
-        if magnificationEnabled {
-            let magnifiedSize = defaults?.double(forKey: "largesize") ?? 128.0
-            return CGFloat(magnifiedSize + 20)
+    var isDockAutohidden: Bool { CoreDockGetAutoHideEnabled() }
+
+    var geometry: DockGeometry {
+        var orientation: Int32 = 0
+        var pinning: Int32 = 0
+        CoreDockGetOrientationAndPinning(&orientation, &pinning)
+        let edge: DockEdge = switch orientation {
+        case 3: .left
+        case 4: .right
+        default: .bottom
         }
-        return Constants.UI.dockHeight
+        let tileSize = Self.points(CoreDockGetTileSize())
+        let magnifiedSize = Self.points(CoreDockGetMagnificationSize())
+        return DockGeometry(
+            edge: edge,
+            tileSize: tileSize,
+            magnifiedSize: CoreDockIsMagnificationEnabled() && magnifiedSize > tileSize ? magnifiedSize : nil
+        )
     }
-    
-    // Get dock orientation: 'bottom', 'left', or 'right'
-    func getDockOrientation() -> String {
-        let defaults = UserDefaults(suiteName: "com.apple.dock")
-        return defaults?.string(forKey: "orientation") ?? "bottom"
+
+    /// The Dock reports sizes as a fraction of its range from 16 to 128 points.
+    private static func points(_ fraction: Float) -> CGFloat {
+        16 + CGFloat(fraction) * 112
     }
-    
+
+    /// Whether the Dock's icons can move right now because of the pointer.
+    var movesUnderPointer: Bool {
+        let geometry = geometry
+        guard isDockAutohidden || geometry.magnifiedSize != nil else { return false }
+        return isNearDock(NSEvent.mouseLocation, geometry: geometry)
+    }
+
     // Get screen containing the dock
     func getScreenWithDock() -> NSScreen? {
-        let orientation = getDockOrientation()
+        let edge = geometry.edge
         
         // For left/right orientations, dock is typically on the leftmost/rightmost screen
-        if orientation == "left" {
+        if edge == .left {
             return NSScreen.screens.min(by: { $0.frame.minX < $1.frame.minX })
-        } else if orientation == "right" {
+        } else if edge == .right {
             return NSScreen.screens.max(by: { $0.frame.maxX < $1.frame.maxX })
         }
         
@@ -52,33 +82,65 @@ class DockService {
         return workspace.runningApplications.first(where: { $0.bundleIdentifier == Constants.Identifiers.dockBundleID })
     }
 
+    /// Takes a point in event coordinates (origin top left).
     func isPointNearDockArea(_ point: CGPoint) -> Bool {
-        guard let screen = getScreenContainingPoint(point) ?? NSScreen.main ?? NSScreen.screens.first else {
-            return false
-        }
-
-        let dockHeight = getDockHeight()
-        let magnificationHeight = getDockMagnificationSize()
-        let maxDockHeight = max(dockHeight, magnificationHeight) + 24
-        let orientation = getDockOrientation()
-
-        switch orientation {
-        case "left":
-            return point.x <= screen.frame.minX + maxDockHeight
-        case "right":
-            return point.x >= screen.frame.maxX - maxDockHeight
-        default:
-            return point.y >= screen.frame.maxY - maxDockHeight
-        }
+        isNearDock(NSScreen.appKitPoint(fromEvent: point), geometry: geometry)
     }
-    
-    func findAppUnderCursor(at point: CGPoint) -> (app: NSRunningApplication, url: URL, iconCenter: CGPoint)? {
+
+    private func isNearDock(_ point: NSPoint, geometry: DockGeometry) -> Bool {
+        guard let screen = getScreenContainingPoint(point) else { return false }
+        return geometry.distance(of: point, fromEdgeOf: screen.frame) <= geometry.bandDepth
+    }
+
+    /// Frame of a Dock item in AppKit screen coordinates.
+    func frame(of element: AXUIElement) -> NSRect? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, "AXFrame" as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var frame = CGRect.zero
+        guard AXValueGetValue(value as! AXValue, .cgRect, &frame) else { return nil }
+        return NSScreen.appKitRect(fromEvent: frame)
+    }
+
+    /// The Dock item that belongs to a running app.
+    func dockItem(for app: NSRunningApplication) -> AXUIElement? {
+        guard let dock = findDockProcess() else { return nil }
+        let lists = children(of: AXUIElementCreateApplication(dock.processIdentifier))
+        let items = lists.flatMap(children(of:)).compactMap { item -> (element: AXUIElement, url: URL)? in
+            var url: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(item, Constants.Accessibility.urlKey, &url) == .success,
+                  let url = url as? URL else { return nil }
+            return (item, url)
+        }
+        // Copies of an app share the bundle identifier, so the exact path wins.
+        let path = app.bundleURL?.standardizedFileURL.path
+        return (items.first { $0.url.standardizedFileURL.path == path }
+            ?? items.first { findRunningApp(for: $0.url) == app })?.element
+    }
+
+    var isPointerOnDock: Bool {
+        guard let dock = findDockProcess() else { return false }
+        return children(of: AXUIElementCreateApplication(dock.processIdentifier))
+            .compactMap(frame(of:)).contains { $0.contains(NSEvent.mouseLocation) }
+    }
+
+    private func children(of element: AXUIElement) -> [AXUIElement] {
+        var value: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value)
+        return value as? [AXUIElement] ?? []
+    }
+
+    func findAppUnderMouse() -> (app: NSRunningApplication, url: URL, dockAnchor: NSPoint)? {
+        CGEvent(source: nil).flatMap { findAppUnderCursor(at: $0.location) }
+    }
+
+    /// Takes a point in event coordinates (origin top left).
+    func findAppUnderCursor(at point: CGPoint) -> (app: NSRunningApplication, url: URL, dockAnchor: NSPoint)? {
         // Early return if point is not near dock
-        guard isPointNearDockArea(point) else {
+        guard isPointNearDockArea(point),
+              let screen = getScreenContainingPoint(NSScreen.appKitPoint(fromEvent: point)) else {
             return nil
         }
-        
-        let screen = getScreenContainingPoint(point) ?? NSScreen.main ?? NSScreen.screens[0]
 
         let systemWide = AXUIElementCreateSystemWide()
         var elementUntyped: AXUIElement?
@@ -86,29 +148,6 @@ class DockService {
         guard AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &elementUntyped) == .success,
               let element = elementUntyped else {
             return nil
-        }
-        
-        // Get the element frame using position and size
-        var positionValue: CFTypeRef?
-        var sizeValue: CFTypeRef?
-        var iconCenter = point
-        
-        if AXUIElementCopyAttributeValue(element, Constants.Accessibility.frameKey, &positionValue) == .success,
-           AXUIElementCopyAttributeValue(element, Constants.Accessibility.sizeKey, &sizeValue) == .success,
-           CFGetTypeID(positionValue!) == AXValueGetTypeID(),
-           CFGetTypeID(sizeValue!) == AXValueGetTypeID() {
-            
-            let position = positionValue as! AXValue
-            let size = sizeValue as! AXValue
-            
-            var pointValue = CGPoint.zero
-            var sizeValue = CGSize.zero
-            
-            if AXValueGetValue(position, .cgPoint, &pointValue) &&
-               AXValueGetValue(size, .cgSize, &sizeValue) {
-                iconCenter = CGPoint(x: pointValue.x + sizeValue.width/2,
-                                   y: pointValue.y + sizeValue.height)
-            }
         }
         
         var pid: pid_t = 0
@@ -127,8 +166,8 @@ class DockService {
            let url = urlRef as URL? {
             
             // Find the corresponding running application
-            if let app = findRunningApp(for: url) {
-                return (app: app, url: url, iconCenter: iconCenter)
+            if let app = findRunningApp(for: url), let icon = frame(of: element) {
+                return (app: app, url: url, dockAnchor: geometry.anchor(forIcon: icon, on: screen.frame))
             }
         }
         
@@ -278,38 +317,6 @@ class DockService {
                 AXUIElementSetAttributeValue(axElement, "AXFocused" as CFString, false as CFTypeRef)
             }
         }
-    }
-    
-    // Add method to get dock height
-    func getDockHeight() -> CGFloat {
-        // Get the dock's frame
-        guard let dockFrame = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier else {
-            return 70
-        }
-        
-        let dockElement = AXUIElementCreateApplication(dockFrame)
-        var position: CFTypeRef?
-        var size: CFTypeRef?
-        
-        // Get dock position and size
-        guard AXUIElementCopyAttributeValue(dockElement, kAXPositionAttribute as CFString, &position) == .success,
-              AXUIElementCopyAttributeValue(dockElement, kAXSizeAttribute as CFString, &size) == .success,
-              let positionRef = position,
-              let sizeRef = size,
-              CFGetTypeID(positionRef) == AXValueGetTypeID(),
-              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
-            return 70
-        }
-        
-        var point = CGPoint.zero
-        var dockSize = CGSize.zero
-        
-        // Force cast is safe here because we checked the type IDs above
-        AXValueGetValue(positionRef as! AXValue, .cgPoint, &point)
-        AXValueGetValue(sizeRef as! AXValue, .cgSize, &dockSize)
-        
-        // Return dock height
-        return dockSize.height
     }
     
     enum DockServiceError: Error {

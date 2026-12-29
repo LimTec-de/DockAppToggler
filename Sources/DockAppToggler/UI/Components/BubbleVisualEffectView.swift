@@ -1,126 +1,85 @@
 import AppKit
-import Cocoa
 
-class BubbleVisualEffectView: NSVisualEffectView {
-    var showsArrow: Bool = true {
-        didSet {
-            updateLayer()
-        }
+/// Menu background, optionally with an arrow pointing down to the Dock icon.
+final class BubbleVisualEffectView: NSVisualEffectView {
+    private static let cornerRadius: CGFloat = 12
+
+    var showsArrow = true {
+        didSet { updateShape() }
     }
-    
-    override func updateLayer() {
-        super.updateLayer()
-        
-        // Create bubble shape with arrow
-        let path = NSBezierPath()
-        let bounds = self.bounds
-        let radius: CGFloat = 10
-        
-        // Start from bottom center (arrow tip)
-        let arrowTipX = bounds.midX
-        let arrowTipY = Constants.UI.arrowOffset
-        
-        // Create the main rounded rectangle first, but exclude the bottom edge
-        let rect = NSRect(x: bounds.minX,
-                         y: bounds.minY + (showsArrow ? Constants.UI.arrowHeight : 0),
-                         width: bounds.width,
-                         height: bounds.height - (showsArrow ? Constants.UI.arrowHeight : 0))
-        
-        // Create custom path for rounded rectangle with partial bottom edge
-        let roundedRect = NSBezierPath()
-        
-        // Start from the arrow connection point on the left
-        if showsArrow {
-            roundedRect.move(to: NSPoint(x: arrowTipX - Constants.UI.arrowWidth/2, y: rect.minY))
-        } else {
-            roundedRect.move(to: NSPoint(x: rect.minX + radius, y: rect.minY))
-        }
-        
-        // Draw left bottom corner and left side
-        if showsArrow {
-            roundedRect.line(to: NSPoint(x: rect.minX + radius, y: rect.minY))
-        }
-        roundedRect.appendArc(withCenter: NSPoint(x: rect.minX + radius, y: rect.minY + radius),
-                            radius: radius,
-                            startAngle: 270,
-                            endAngle: 180,
-                            clockwise: true)
-        
-        // Left side and top-left corner
-        roundedRect.line(to: NSPoint(x: rect.minX, y: rect.maxY - radius))
-        roundedRect.appendArc(withCenter: NSPoint(x: rect.minX + radius, y: rect.maxY - radius),
-                            radius: radius,
-                            startAngle: 180,
-                            endAngle: 90,
-                            clockwise: true)
-        
-        // Top edge
-        roundedRect.line(to: NSPoint(x: rect.maxX - radius, y: rect.maxY))
-        
-        // Top-right corner and right side
-        roundedRect.appendArc(withCenter: NSPoint(x: rect.maxX - radius, y: rect.maxY - radius),
-                            radius: radius,
-                            startAngle: 90,
-                            endAngle: 0,
-                            clockwise: true)
-        roundedRect.line(to: NSPoint(x: rect.maxX, y: rect.minY + radius))
-        
-        // Right bottom corner
-        roundedRect.appendArc(withCenter: NSPoint(x: rect.maxX - radius, y: rect.minY + radius),
-                            radius: radius,
-                            startAngle: 0,
-                            endAngle: 270,
-                            clockwise: true)
-        
-        // Bottom edge to arrow
-        if showsArrow {
-            roundedRect.line(to: NSPoint(x: arrowTipX + Constants.UI.arrowWidth/2, y: rect.minY))
-            
-            // Create arrow path
-            let arrowPath = NSBezierPath()
-            arrowPath.move(to: NSPoint(x: arrowTipX + Constants.UI.arrowWidth/2, y: rect.minY))
-            arrowPath.line(to: NSPoint(x: arrowTipX, y: arrowTipY))
-            arrowPath.line(to: NSPoint(x: arrowTipX - Constants.UI.arrowWidth/2, y: rect.minY))
-            path.append(arrowPath)
-        } else {
-            roundedRect.line(to: NSPoint(x: rect.minX + radius, y: rect.minY))
-        }
-        
-        // Combine paths
-        path.append(roundedRect)
-        
-        // Create mask layer for the entire shape
-        let maskLayer = CAShapeLayer()
-        maskLayer.path = path.cgPath
-        self.layer?.mask = maskLayer
-        
-        // Add border layer only for the custom rounded rectangle path
-        let borderLayer = CAShapeLayer()
-        borderLayer.path = roundedRect.cgPath
-        borderLayer.lineWidth = 0.9
-        borderLayer.fillColor = nil
-        let isDark = effectiveAppearance.isDarkMode
-        borderLayer.strokeColor = (isDark
-            ? NSColor(white: 1.0, alpha: 0.12)
-            : NSColor(white: 0.0, alpha: 0.10)).cgColor
-        
-        // Remove any existing border layers
-        self.layer?.sublayers?.removeAll(where: { $0.name == "borderLayer" })
-        
-        // Add new border layer
-        borderLayer.name = "borderLayer"
-        self.layer?.addSublayer(borderLayer)
+
+    private let border = CAShapeLayer()
+    /// Keeps the Dock's own tooltip from shining through.
+    private let tint = CAShapeLayer()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        material = .menu
+        blendingMode = .behindWindow
+        state = .active
+        wantsLayer = true
+        layer?.addSublayer(tint)
+        border.fillColor = nil
+        border.zPosition = 1
+        layer?.addSublayer(border)
+        updateShape()
     }
-    
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateShape()
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        
-        // Update border color when appearance changes
-        if let borderLayer = self.layer?.sublayers?.first(where: { $0.name == "borderLayer" }) as? CAShapeLayer {
-            let isDark = effectiveAppearance.isDarkMode
-            borderLayer.strokeColor = (isDark
-                ? NSColor(white: 1.0, alpha: 0.12)
-                : NSColor(white: 0.0, alpha: 0.10)).cgColor
+        updateColors()
+    }
+
+    private func updateShape() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        // The blur happens in the window server, which only follows the mask image.
+        let shape = shape(in: bounds)
+        maskImage = NSImage(size: bounds.size, flipped: false) { _ in
+            NSColor.black.setFill()
+            NSGraphicsContext.current?.cgContext.addPath(shape)
+            NSGraphicsContext.current?.cgContext.fillPath()
+            return true
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tint.frame = bounds
+        tint.path = shape
+        border.frame = bounds
+        border.path = self.shape(in: bounds.insetBy(dx: 0.5, dy: 0.5))
+        CATransaction.commit()
+        updateColors()
+        window?.invalidateShadow()
+    }
+
+    private func updateColors() {
+        let isDark = effectiveAppearance.isDarkMode
+        tint.fillColor = NSColor(white: isDark ? 0.16 : 0.96, alpha: 0.88).cgColor
+        border.strokeColor = (isDark
+            ? NSColor(white: 1, alpha: 0.16)
+            : NSColor(white: 1, alpha: 0.5)).cgColor
+    }
+
+    private func shape(in rect: NSRect) -> CGPath {
+        let arrowHeight = showsArrow ? Constants.UI.arrowHeight : 0
+        let body = NSRect(x: rect.minX, y: rect.minY + arrowHeight, width: rect.width, height: rect.height - arrowHeight)
+        let bubble = CGPath(roundedRect: body, cornerWidth: Self.cornerRadius, cornerHeight: Self.cornerRadius, transform: nil)
+        guard showsArrow else { return bubble }
+
+        let halfWidth = Constants.UI.arrowWidth / 2
+        let arrow = CGMutablePath()
+        arrow.move(to: CGPoint(x: rect.midX - halfWidth, y: body.minY + 1))
+        arrow.addLine(to: CGPoint(x: rect.midX - halfWidth, y: body.minY))
+        arrow.addArc(tangent1End: CGPoint(x: rect.midX, y: rect.minY - 1), tangent2End: CGPoint(x: rect.midX + halfWidth, y: body.minY), radius: 2)
+        arrow.addLine(to: CGPoint(x: rect.midX + halfWidth, y: body.minY))
+        arrow.addLine(to: CGPoint(x: rect.midX + halfWidth, y: body.minY + 1))
+        arrow.closeSubpath()
+        return bubble.union(arrow)
     }
 }

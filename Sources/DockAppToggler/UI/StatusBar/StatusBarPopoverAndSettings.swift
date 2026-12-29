@@ -45,6 +45,7 @@ private final class SettingsViewController: NSViewController {
     private var tooltipsCheckbox: NSButton!
     private var optionTabCheckbox: NSButton!
     private var previewsCheckbox: NSButton!
+    private var dimmingCheckbox: NSButton!
     private var trayLimitCheckbox: NSButton!
     private var shortcutButton: NSButton!
     private var shortcutStatusLabel: NSTextField!
@@ -142,9 +143,10 @@ private final class SettingsViewController: NSViewController {
         tooltipsCheckbox = makeCheckbox(title: "Tray-Tooltips aktivieren", action: #selector(toggleTooltips(_:)))
         optionTabCheckbox = makeCheckbox(title: "Window Switching aktivieren", action: #selector(toggleOptionTab(_:)))
         previewsCheckbox = makeCheckbox(title: "Fenstervorschauen aktivieren", action: #selector(toggleWindowPreviews(_:)))
+        dimmingCheckbox = makeCheckbox(title: "Inaktive Fenster abdunkeln", action: #selector(toggleDimming(_:)))
         trayLimitCheckbox = makeCheckbox(title: "Tray-Iconbegrenzung aktivieren", action: #selector(toggleTrayIconLimit(_:)))
 
-        for checkbox in [autostartCheckbox!, tooltipsCheckbox!, optionTabCheckbox!, previewsCheckbox!, trayLimitCheckbox!] {
+        for checkbox in [autostartCheckbox!, tooltipsCheckbox!, optionTabCheckbox!, previewsCheckbox!, dimmingCheckbox!, trayLimitCheckbox!] {
             stackView.addArrangedSubview(checkbox)
         }
     }
@@ -228,6 +230,7 @@ private final class SettingsViewController: NSViewController {
         tooltipsCheckbox?.state = UserDefaults.standard.bool(forKey: "StatusBarTooltipsEnabled", defaultValue: false) ? .on : .off
         optionTabCheckbox?.state = UserDefaults.standard.bool(forKey: "OptionTabEnabled", defaultValue: false) ? .on : .off
         previewsCheckbox?.state = WindowThumbnailView.arePreviewsDisabled() ? .off : .on
+        dimmingCheckbox?.state = UserDefaults.standard.bool(forKey: InactiveWindowDimmer.enabledKey) ? .on : .off
         trayLimitCheckbox?.state = UserDefaults.standard.bool(forKey: "TrayIconLimitEnabled", defaultValue: false) ? .on : .off
         shortcutButton?.title = KeyboardShortcut.savedSwitchingShortcut.displayString
         refreshPermissionLabels()
@@ -279,6 +282,11 @@ private final class SettingsViewController: NSViewController {
         UserDefaults.standard.set(enabled, forKey: "WindowPreviewsEnabled")
         // Window previews capture the windows → Screen Recording.
         if enabled { AppPermissionRequester.requestScreenRecordingIfNeeded() }
+    }
+
+    @objc private func toggleDimming(_ sender: NSButton) {
+        UserDefaults.standard.set(sender.state == .on, forKey: InactiveWindowDimmer.enabledKey)
+        NotificationCenter.default.post(name: .dimInactiveWindowsStateChanged, object: nil)
     }
 
     @objc private func toggleTrayIconLimit(_ sender: NSButton) {

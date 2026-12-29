@@ -23,6 +23,16 @@ extension NSScreen {
         }
     }
 
+    /// Converts from event and Accessibility coordinates (origin at the top left of the primary screen).
+    static func appKitPoint(fromEvent point: CGPoint) -> NSPoint {
+        NSPoint(x: point.x, y: (screens.first?.frame.height ?? 0) - point.y)
+    }
+
+    static func appKitRect(fromEvent rect: CGRect) -> NSRect {
+        let bottomLeft = appKitPoint(fromEvent: CGPoint(x: rect.minX, y: rect.maxY))
+        return NSRect(origin: bottomLeft, size: rect.size)
+    }
+
     static func screen(containing point: NSPoint) -> NSScreen? {
         NSScreen.screens.first { $0.frame.contains(point) }
     }

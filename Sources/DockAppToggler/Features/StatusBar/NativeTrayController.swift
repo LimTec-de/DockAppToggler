@@ -10,10 +10,12 @@ final class NativeTrayController {
     private let boundaryIdentifier: String
     private let alwaysHiddenIdentifier: String
     private let changed: () -> Void
+    private let overflowArea: () -> (screen: NSScreen, width: CGFloat)?
     private var assertion: MenuBarVisibility?
     private var layout: TrayMenuLayout?
     private var task: Task<Void, Never>?
     private var inventoryRefreshTask: Task<Void, Never>?
+    private var isOverflowRequested = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private var generation = 0
     private let overflow = TrayOverflowPanel()
@@ -22,11 +24,20 @@ final class NativeTrayController {
     private var alwaysHidden = false
     private(set) var errorMessage: String?
 
-    init(ownBundle: String, boundaryIdentifier: String, alwaysHiddenIdentifier: String, changed: @escaping () -> Void) {
+    var isOverflowVisible: Bool { overflow.isVisible }
+
+    init(ownBundle: String, boundaryIdentifier: String, alwaysHiddenIdentifier: String,
+         overflowArea: @escaping () -> (screen: NSScreen, width: CGFloat)? = {
+             NSScreen.screens.compactMap { screen -> (screen: NSScreen, width: CGFloat)? in
+                 guard screen.safeAreaInsets.top > 0, let area = screen.auxiliaryTopRightArea else { return nil }
+                 return (screen, area.width)
+             }.min { $0.width < $1.width }
+         }, changed: @escaping () -> Void) {
         self.ownBundle = ownBundle
         self.boundaryIdentifier = boundaryIdentifier
         self.alwaysHiddenIdentifier = alwaysHiddenIdentifier
         self.changed = changed
+        self.overflowArea = overflowArea
         for notification in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             let observer = NSWorkspace.shared.notificationCenter.addObserver(forName: notification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.scheduleInventoryRefresh() }
@@ -45,11 +56,25 @@ final class NativeTrayController {
         }
     }
 
-    func set(collapsed: Bool, editing: Bool, alwaysHidden: Bool) {
+    /// macOS attributes menu bar icons to a bundle only for apps installed here. All others,
+    /// including this app, disappear under every restriction, whatever it allows.
+    nonisolated static func isAttributable(_ bundle: URL) -> Bool {
+        bundle.resolvingSymlinksInPath().path.hasPrefix("/Applications/")
+    }
+
+    func set(collapsed: Bool, editing: Bool, alwaysHidden: Bool, showOverflow: Bool = false) {
+        guard Self.isAttributable(Bundle.main.bundleURL) else {
+            stop()
+            errorMessage = "Menüleisten-Icons lassen sich nur verstecken, wenn DockAppToggler im Ordner „Programme“ liegt. "
+                + "Von einem anderen Ort aus würde macOS auch das Symbol von DockAppToggler ausblenden."
+            changed()
+            return
+        }
         task?.cancel()
         generation += 1
         let request = generation
         isCollapsed = collapsed
+        isOverflowRequested = !collapsed && showOverflow
         self.editing = editing
         self.alwaysHidden = alwaysHidden
         errorMessage = nil
@@ -89,9 +114,8 @@ final class NativeTrayController {
                 }
                 guard let layout else { return }
                 let bundles = layout.bundles(collapsed: collapsed, editing: editing)
-                let notchScreen = NSScreen.screens.filter { $0.safeAreaInsets.top > 0 }
-                    .min { ($0.auxiliaryTopRightArea?.width ?? 0) < ($1.auxiliaryTopRightArea?.width ?? 0) }
-                let needsOverflow = layout.needsOverflow(bundles: bundles, safeWidth: notchScreen?.auxiliaryTopRightArea?.width, ownBundle: ownBundle)
+                let area = overflowArea()
+                let needsOverflow = layout.needsOverflow(bundles: bundles, safeWidth: area?.width, ownBundle: ownBundle)
                 if !needsOverflow && (editing || (!collapsed && !alwaysHidden)) {
                     assertion?.invalidate()
                     assertion = nil
@@ -102,8 +126,8 @@ final class NativeTrayController {
                 let allowed = needsOverflow ? [] : bundles
                 try await apply(allowed: allowed, request: request)
                 guard request == generation, !Task.isCancelled else { return }
-                if needsOverflow, let notchScreen {
-                    try overflow.show(bundles: bundles, on: notchScreen) { [weak self] bundle in
+                if needsOverflow, isOverflowRequested, let area {
+                    try overflow.show(bundles: bundles, on: area.screen) { [weak self] bundle in
                         self?.openMenu(for: bundle)
                     }
                 }
@@ -118,6 +142,10 @@ final class NativeTrayController {
                 changed()
             }
         }
+    }
+
+    func toggleFromBoundary() {
+        set(collapsed: !isCollapsed, editing: editing, alwaysHidden: alwaysHidden, showOverflow: isCollapsed)
     }
 
     private func apply(allowed: [String], request: Int) async throws {
@@ -148,8 +176,7 @@ final class NativeTrayController {
             do {
                 // While the strip is open, expose only the selected app beside the
                 // system controls, so its original menu has a reachable anchor.
-                let safeWidth = NSScreen.screens.filter { $0.safeAreaInsets.top > 0 }
-                    .compactMap { $0.auxiliaryTopRightArea?.width }.min()
+                let safeWidth = overflowArea()?.width
                 if layout?.needsOverflow(bundles: [bundle], safeWidth: safeWidth, ownBundle: ownBundle) == true {
                     throw TrayMenuError.message("Für die Icons dieser App ist rechts neben der Notch zu wenig Platz. Bitte reduziere die sichtbaren System-Icons.")
                 }
@@ -170,7 +197,7 @@ final class NativeTrayController {
         assertion?.invalidate()
         assertion = nil
         layout = nil
-        set(collapsed: isCollapsed, editing: editing, alwaysHidden: alwaysHidden)
+        set(collapsed: isCollapsed, editing: editing, alwaysHidden: alwaysHidden, showOverflow: isOverflowRequested)
     }
 
     func stop() {
@@ -179,6 +206,7 @@ final class NativeTrayController {
         task = nil
         inventoryRefreshTask?.cancel()
         inventoryRefreshTask = nil
+        isOverflowRequested = false
         assertion?.invalidate()
         assertion = nil
         layout = nil

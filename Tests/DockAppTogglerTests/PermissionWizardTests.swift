@@ -1,3 +1,4 @@
+import AppKit
 import Testing
 @testable import DockAppToggler
 
@@ -11,11 +12,11 @@ struct PermissionWizardTests {
         var steps: [PermissionStep] {
             [
                 PermissionStep(title: "Bedienungshilfen", settingsURLString: "",
-                               isGranted: { self.accessibility }, needsRestartToTakeEffect: false),
+                               isGranted: { self.accessibility }),
                 PermissionStep(title: "Eingabeüberwachung", settingsURLString: "",
-                               isGranted: { self.input }, needsRestartToTakeEffect: true),
+                               isGranted: { self.input }, isGrantedAfterRestart: { true }),
                 PermissionStep(title: "Bildschirmaufnahme", settingsURLString: "",
-                               isGranted: { self.screen }, needsRestartToTakeEffect: true)
+                               isGranted: { self.screen }, isGrantedAfterRestart: { true })
             ]
         }
     }
@@ -61,6 +62,8 @@ struct PermissionWizardTests {
         var progress = PermissionWizardProgress(steps: permissions.steps)
         #expect(progress.refresh() == .permission(1))
         progress.confirmGrant(at: 1)
+        #expect(progress.isDone(permissions.steps[1]))
+        #expect(!progress.isDone(permissions.steps[2]))
         #expect(progress.refresh() == .permission(2))
         progress.confirmGrant(at: 2)
         #expect(progress.refresh() == .restart)
@@ -125,10 +128,10 @@ struct PermissionWizardTests {
     @Test func systemDialogMustFinishBeforeAdvancingEvenIfGrantArrivesEarly() {
         var microphoneGranted = false
         let microphone = PermissionStep(title: "Mikrofon", settingsURLString: "",
-                                       isGranted: { microphoneGranted }, needsRestartToTakeEffect: false,
+                                       isGranted: { microphoneGranted },
                                        requestAccess: { _ in })
         let speech = PermissionStep(title: "Spracherkennung", settingsURLString: "",
-                                   isGranted: { false }, needsRestartToTakeEffect: false,
+                                   isGranted: { false },
                                    requestAccess: { _ in })
         var progress = PermissionWizardProgress(steps: [microphone, speech])
         #expect(progress.beginRequest(at: 0) == true)
@@ -143,7 +146,7 @@ struct PermissionWizardTests {
 
     @Test func deniedSystemConsentCannotBeSkippedByConfirmation() {
         let step = PermissionStep(title: "Mikrofon", settingsURLString: "",
-                                  isGranted: { false }, needsRestartToTakeEffect: false,
+                                  isGranted: { false },
                                   requestAccess: { _ in })
         var progress = PermissionWizardProgress(steps: [step])
         #expect(progress.beginRequest(at: 0) == true)
@@ -156,10 +159,10 @@ struct PermissionWizardTests {
     @Test func addingStepsDuringSystemConsentPreservesOrderAndDefersRestart() {
         var microphoneGranted = false
         let microphone = PermissionStep(title: "Mikrofon", settingsURLString: "",
-                                       isGranted: { microphoneGranted }, needsRestartToTakeEffect: false,
+                                       isGranted: { microphoneGranted },
                                        requestAccess: { _ in })
         let screen = PermissionStep(title: "Bildschirmaufnahme", settingsURLString: "",
-                                    isGranted: { false }, needsRestartToTakeEffect: true)
+                                    isGranted: { false }, isGrantedAfterRestart: { true })
         var progress = PermissionWizardProgress(steps: [microphone])
         #expect(progress.beginRequest(at: 0) == true)
         progress.include(steps: [microphone, screen])
@@ -169,5 +172,33 @@ struct PermissionWizardTests {
         #expect(progress.refresh() == .permission(1))
         progress.confirmGrant(at: 1)
         #expect(progress.refresh() == .restart)
+    }
+
+    /// Presents the real window with simulated grants; opens no System Settings pane.
+    @Test func assistantRestartsOnceWhenANewProcessSeesTheGrant() async throws {
+        _ = NSApplication.shared
+        var accessibility = false
+        var visibleToNewProcess = false
+        var restarts = 0
+        var finished = 0
+        PermissionAssistantWindowController.present(
+            steps: [
+                PermissionStep(title: "Bedienungshilfen", settingsURLString: "", isGranted: { accessibility }),
+                PermissionStep(title: "Bildschirmaufnahme", settingsURLString: "", isGranted: { false },
+                               isGrantedAfterRestart: { visibleToNewProcess })
+            ],
+            onGranted: { finished += 1 }, onRestart: { restarts += 1 }
+        )
+        let window = try #require(NSApp.windows.first { $0.title == "Berechtigungen erteilen" })
+        defer { window.close() }
+
+        accessibility = true
+        try await Task.sleep(for: .seconds(1))
+        #expect(restarts == 0, "Must not restart before every permission is granted")
+
+        visibleToNewProcess = true
+        try await Task.sleep(for: .seconds(6))
+        #expect(restarts == 1)
+        #expect(finished == 0, "Startup continues in the new process, not in this one")
     }
 }

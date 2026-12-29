@@ -12,7 +12,7 @@ class WindowChooserController: NSWindowController {
     
     // Keep other properties private
     private var app: NSRunningApplication
-    private let iconCenter: CGPoint
+    private let dockAnchor: CGPoint
     private var visualEffectView: NSVisualEffectView?
     private var trackingArea: NSTrackingArea?
     private var isClosing: Bool = false
@@ -42,7 +42,7 @@ class WindowChooserController: NSWindowController {
          callback: @escaping (AXUIElement, Bool) -> Void) {
         
         self.app = app
-        self.iconCenter = point
+        self.dockAnchor = point
         self.callback = callback
         self.menuTitle = app.localizedName ?? "Unknown"
         self.isHistoryMenu = isHistory
@@ -56,7 +56,7 @@ class WindowChooserController: NSWindowController {
             x: 0,
             y: 0,
             width: Constants.UI.windowWidth,
-            height: Constants.UI.windowHeight(for: filteredWindows.count)
+            height: Constants.UI.windowHeight(for: filteredWindows.count) + arrowHeight
         )
         
         // Create window with proper type specifications
@@ -97,15 +97,14 @@ class WindowChooserController: NSWindowController {
             windows: filteredWindows,  // Use filtered windows
             appName: app.localizedName ?? "Unknown",
             app: app,
-            iconCenter: point,
+            dockAnchor: point,
             isHistory: isHistory,
             callback: callback
         )
         
         // Add chooser view to the visual effect view instead of window's content view
         if let visualEffect = self.visualEffectView {
-            visualEffect.addSubview(chooserView)
-            chooserView.frame = visualEffect.bounds
+            embed(chooserView, in: visualEffect)
         }
         
         self.chooserView = chooserView
@@ -131,15 +130,7 @@ class WindowChooserController: NSWindowController {
             
             window.setFrameOrigin(NSPoint(x: adjustedX, y: adjustedY))
         } else {
-            // Position for regular dock menu
-            let adjustedX = point.x - contentRect.width/2
-
-            let dockHeight = DockService.shared.getDockMagnificationSize()
-
-            let adjustedY = pointScreen.frame.minY + dockHeight + Constants.UI.arrowOffset - 4
-
-            
-            window.setFrameOrigin(NSPoint(x: adjustedX, y: adjustedY))
+            window.setFrame(dockFrame(size: contentRect.size, anchor: point), display: false)
         }
     }
     
@@ -151,7 +142,7 @@ class WindowChooserController: NSWindowController {
         guard let window = window else { return }
         window.backgroundColor = .clear
         window.isOpaque = false
-        window.hasShadow = false
+        window.hasShadow = true
         
         // Set appropriate window level based on whether displays have separate spaces
         window.level = NSScreen.displaysHaveSeparateSpaces 
@@ -171,23 +162,9 @@ class WindowChooserController: NSWindowController {
         // continuously while the chooser is visible.
         window.acceptsMouseMovedEvents = true
         
-        // Create container view for shadow
         let containerView = NSView(frame: window.contentView!.bounds)
-        containerView.wantsLayer = true
-        containerView.layer?.masksToBounds = false
-        containerView.layer?.shadowColor = NSColor.black.cgColor
-        containerView.layer?.shadowOpacity = 0.34
-        containerView.layer?.shadowRadius = 24.0
-        containerView.layer?.shadowOffset = .zero
-        
-        // Create and configure the visual effect view with bubble arrow
         let visualEffect = BubbleVisualEffectView(frame: containerView.bounds)
-        visualEffect.material = .menu
-        visualEffect.state = .active
-        visualEffect.blendingMode = .withinWindow
-        visualEffect.wantsLayer = true
-        visualEffect.layer?.masksToBounds = true
-        visualEffect.showsArrow = !isHistoryMenu
+        visualEffect.showsArrow = arrowHeight > 0
         
         window.contentView = containerView
         containerView.addSubview(visualEffect)
@@ -196,6 +173,17 @@ class WindowChooserController: NSWindowController {
         self.visualEffectView = visualEffect
     }
     
+    /// The arrow points down, which only fits a Dock at the bottom.
+    private var arrowHeight: CGFloat {
+        !isHistoryMenu && dockService.geometry.edge == .bottom ? Constants.UI.arrowHeight : 0
+    }
+
+    private func embed(_ chooserView: WindowChooserView, in container: NSView) {
+        chooserView.frame = container.bounds
+        chooserView.autoresizingMask = [.width, .height]
+        container.addSubview(chooserView)
+    }
+
     private func setupTrackingArea() {
         guard let window = window, let contentView = window.contentView else { return }
         
@@ -305,13 +293,22 @@ class WindowChooserController: NSWindowController {
         }
     }
     
-    func updateWindowSize(to height: CGFloat) {
-        guard let window = window else { return }
+    private func dockFrame(size: NSSize, anchor: NSPoint) -> NSRect {
+        let screen = dockService.getScreenContainingPoint(anchor) ?? NSScreen.main ?? NSScreen.screens.first!
+        return dockService.geometry.chooserFrame(size: size, anchor: anchor, within: screen.visibleFrame)
+    }
+
+    func updateWindowSize(to contentHeight: CGFloat) {
+        let height = contentHeight + arrowHeight
+        guard let window, abs(window.frame.height - height) > 1 else { return }
         
         // Calculate new frame
         let newFrame = NSRect(
             x: window.frame.origin.x,
-            y: window.frame.origin.y,
+            // Grow upward from a Dock at the bottom, otherwise stay centered on the icon.
+            y: !isHistoryMenu && dockService.geometry.edge != .bottom
+                ? window.frame.midY - height / 2
+                : window.frame.origin.y,
             width: Constants.UI.windowWidth,
             height: height
         )
@@ -347,12 +344,6 @@ class WindowChooserController: NSWindowController {
             chooserView = nil
         }
 
-        // Resize the chooser to fit the new window count before layout.
-        let targetHeight = Constants.UI.windowHeight(for: windows.count)
-        if let currentHeight = window?.frame.height, abs(currentHeight - targetHeight) > 1 {
-            updateWindowSize(to: targetHeight)
-        }
-
         if let existingView = chooserView {
             let currentWindows = existingView.options
             let sortedIncomingWindows = WindowChooserView.sortWindows(windows, app: app, isHistory: false)
@@ -371,19 +362,22 @@ class WindowChooserController: NSWindowController {
                 windows: windows,
                 appName: app.localizedName ?? "Unknown",
                 app: app,
-                iconCenter: point,
+                dockAnchor: point,
                 isHistory: false,
                 callback: callback
             )
 
             if let containerView = window?.contentView?.subviews.first {
-                containerView.addSubview(newView)
-                newView.frame = containerView.bounds
+                embed(newView, in: containerView)
             }
 
             chooserView = newView
         }
 
+        // The view leaves out windows that are too small to list.
+        if let count = chooserView?.options.count {
+            updateWindowSize(to: Constants.UI.windowHeight(for: count))
+        }
         updatePosition(point)
 
         DispatchQueue.main.async { [weak self] in
@@ -391,7 +385,7 @@ class WindowChooserController: NSWindowController {
         }
     }
 
-    func updatePosition(_ iconCenter: CGPoint) {
+    func updatePosition(_ dockAnchor: CGPoint) {
         guard let window = window else { return }
         
         // Ensure window stays above previews
@@ -401,18 +395,8 @@ class WindowChooserController: NSWindowController {
         window.canHide = false
         window.orderFront(nil)
         
-        // Calculate new window position
-        let menuWidth = window.frame.width
-        let menuHeight = window.frame.height
-        let screenFrame = window.screen?.visibleFrame ?? .zero
-        
-        // Position menu above dock icon
-        let xPos = max(screenFrame.minX, min(iconCenter.x - menuWidth / 2, screenFrame.maxX - menuWidth))
-        let dockHeight = DockService.shared.getDockMagnificationSize()
-        let yPos = dockHeight + Constants.UI.arrowOffset - 4
-        
-        let newFrame = NSRect(x: xPos, y: yPos, width: menuWidth, height: menuHeight)
-        
+        let newFrame = dockFrame(size: window.frame.size, anchor: dockAnchor)
+
         // Slide the window when it visibly moves to a neighboring dock icon
         // (a small jitter still snaps so we don't pay an animation cost for
         // every pixel update).
@@ -450,84 +434,6 @@ class WindowChooserController: NSWindowController {
                 updateWindowSize(to: newHeight)
             }
         }
-    }
-    
-    private func createWindow(with windows: [WindowInfo]) {
-        // Create new window
-        let newWindow = NSWindow(
-            contentRect: NSRect(
-                x: 0,
-                y: 0,
-                width: Constants.UI.windowWidth,
-                height: Constants.UI.windowHeight(for: windows.count)
-            ),
-            styleMask: [],
-            backing: .buffered,
-            defer: false
-        )
-        
-        // Configure window
-        newWindow.backgroundColor = .clear
-        newWindow.isOpaque = false
-        newWindow.hasShadow = true
-        newWindow.level = NSWindow.Level.popUpMenu + 12  // Higher than thumbnail's level of +9
-        newWindow.appearance = NSApp.effectiveAppearance
-        newWindow.alphaValue = 0
-        
-        // Ensure window stays above others and is visible on all spaces
-        newWindow.collectionBehavior = [.transient, .ignoresCycle, .canJoinAllSpaces]
-        
-        // Create container view for shadow
-        let containerView = NSView(frame: newWindow.contentView!.bounds)
-        containerView.wantsLayer = true
-        containerView.layer?.masksToBounds = false
-        containerView.layer?.shadowColor = NSColor.black.cgColor
-        containerView.layer?.shadowOpacity = 0.15
-        containerView.layer?.shadowRadius = 3.0
-        containerView.layer?.shadowOffset = .zero
-        
-        // Create and configure the visual effect view
-        let visualEffect = BubbleVisualEffectView(frame: containerView.bounds)
-        visualEffect.material = .menu
-        visualEffect.state = .active
-        visualEffect.wantsLayer = true
-        visualEffect.layer?.masksToBounds = true
-        
-        // Create chooser view
-        let newView = WindowChooserView(
-            windows: windows,
-            appName: app.localizedName ?? "Unknown",
-            app: app,
-            iconCenter: iconCenter,
-            isHistory: isHistoryMenu,
-            callback: callback
-        )
-        
-        // Set up view hierarchy
-        newWindow.contentView = containerView
-        containerView.addSubview(visualEffect)
-        visualEffect.addSubview(newView)
-        
-        // Update frames
-        visualEffect.frame = containerView.bounds
-        newView.frame = visualEffect.bounds
-        
-        // Store references
-        self.window = newWindow
-        self.chooserView = newView
-        
-        // Show window
-        newWindow.makeKeyAndOrderFront(nil)
-        
-        // Fade in with animation
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = Constants.UI.animationDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            newWindow.animator().alphaValue = 1
-        }
-        
-        // Setup tracking area after window is shown
-        setupTrackingArea()
     }
     
     func needsWindowUpdate(windows: [WindowInfo]) -> Bool {
@@ -680,7 +586,7 @@ class WindowChooserController: NSWindowController {
         // Position window appropriately - use current mouse location to determine screen
         let mouseLocation = NSEvent.mouseLocation
         let screen = dockService.getScreenContainingPoint(mouseLocation) ?? 
-                     dockService.getScreenContainingPoint(iconCenter) ?? 
+                     dockService.getScreenContainingPoint(dockAnchor) ??
                      NSScreen.main ?? 
                      NSScreen.screens.first!
         

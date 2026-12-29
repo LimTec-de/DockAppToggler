@@ -11,10 +11,12 @@ class WindowChooserView: NSView {
     // Change from private to internal
     var options: [WindowInfo] = []
     private var callback: ((AXUIElement, Bool) -> Void)?
-    private var buttons: [NSButton] = []
-    private var hideButtons: [NSButton] = []
-    private var closeButtons: [NSButton] = []
+    private var buttons: [WindowRowButton] = []
+    private var hideButtons: [WindowControlButton] = []
+    private var closeButtons: [WindowControlButton] = []
     private var sideButtons: [NSButton] = []
+    private var rowIcons: [NSImageView] = []
+    private let headerIcon = NSImageView()
     private var titleField: NSTextField!
     private let targetApp: NSRunningApplication
     private var lastMaximizeClickTime: TimeInterval = 0
@@ -22,7 +24,7 @@ class WindowChooserView: NSView {
     internal var topmostWindow: AXUIElement?
     private var lastClickTime: TimeInterval = 0
     // Add property to store dock icon center
-    private let dockIconCenter: NSPoint
+    private let dockAnchor: NSPoint
     // Add new property to store thumbnail view
     internal var thumbnailView: WindowThumbnailView?
     // Change from let to var
@@ -33,8 +35,6 @@ class WindowChooserView: NSView {
     private var maximizeButton: NSButton?
     private var hoverBackgroundView: NSView?
     private weak var lastHoverRelativeButton: NSButton?
-    private var hoverBackgroundCGColorCache: CGColor?
-    private var cachedHoverBackgroundIsDark: Bool = false
     private var hoveredButtonTag: Int?
     private var lastScheduledThumbnailTag: Int?
     private var pendingThumbnailHoverWorkItem: DispatchWorkItem?
@@ -54,6 +54,8 @@ class WindowChooserView: NSView {
     weak var delegate: WindowChooserViewDelegate?
     
     override var acceptsFirstResponder: Bool { true }
+    /// Rows are laid out from the top.
+    override var isFlipped: Bool { true }
 
     override func updateTrackingAreas() {
         if let mouseMoveTrackingArea {
@@ -207,7 +209,7 @@ class WindowChooserView: NSView {
         }
     }
     
-    init(windows: [WindowInfo], appName: String, app: NSRunningApplication, iconCenter: NSPoint, isHistory: Bool = false, callback: @escaping (AXUIElement, Bool) -> Void) {
+    init(windows: [WindowInfo], appName: String, app: NSRunningApplication, dockAnchor: NSPoint, isHistory: Bool = false, callback: @escaping (AXUIElement, Bool) -> Void) {
         // Store history mode
         self.isHistoryMode = isHistory
         
@@ -219,7 +221,7 @@ class WindowChooserView: NSView {
         
         self.callback = callback
         self.targetApp = app
-        self.dockIconCenter = iconCenter
+        self.dockAnchor = dockAnchor
         
         
         
@@ -261,7 +263,7 @@ class WindowChooserView: NSView {
         if !isHistory {
             self.thumbnailView = WindowThumbnailView(
                 targetApp: app,
-                dockIconCenter: iconCenter,
+                dockAnchor: dockAnchor,
                 options: self.options,
                 windowChooser: self.window?.windowController as? WindowChooserController
             )
@@ -275,29 +277,38 @@ class WindowChooserView: NSView {
     }
     
     private func setupTitle(_ appName: String) {
-        titleField = NSTextField(frame: NSRect(
-            x: Constants.UI.windowPadding,
-            y: frame.height - Constants.UI.titleHeight - Constants.UI.titlePadding,
-            width: frame.width - Constants.UI.windowPadding * 2,
-            height: Constants.UI.titleHeight
-        ))
-        
-        // Set title based on mode
-        if isHistoryMode {
-            titleField.stringValue = "Recent Windows"
-        } else {
-            titleField.stringValue = appName
-        }
-        
-        titleField.isEditable = false
-        titleField.isSelectable = false
-        titleField.isBordered = false
-        titleField.drawsBackground = false
-        titleField.textColor = Constants.UI.Theme.titleColor
-        titleField.font = .systemFont(ofSize: 13.5)  // Adjusted title font size to match Dock tooltip
-        titleField.alignment = .center
-        
+        let iconSize: CGFloat = 18
+        headerIcon.image = targetApp.icon
+        headerIcon.frame = NSRect(x: rowFrame(at: 0).minX + 16, y: Constants.UI.menuInset + (Constants.UI.headerHeight - iconSize) / 2,
+                                  width: iconSize, height: iconSize)
+        addSubview(headerIcon)
+
+        titleField = NSTextField(labelWithString: "")
+        titleField.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        titleField.lineBreakMode = .byTruncatingTail
         addSubview(titleField)
+        updateTitle(appName)
+    }
+
+    private func updateTitle(_ title: String) {
+        titleField.stringValue = title
+        // The list of recent windows belongs to no single app.
+        headerIcon.isHidden = isHistoryMode
+        let x = isHistoryMode ? Constants.UI.menuInset + 10 : Constants.UI.menuTitleX
+        let height = titleField.intrinsicContentSize.height
+        titleField.frame = NSRect(x: x, y: Constants.UI.menuInset + (Constants.UI.headerHeight - height) / 2,
+                                  width: bounds.width - x - Constants.UI.menuInset - 10, height: height)
+    }
+
+    private func rowFrame(at index: Int) -> NSRect {
+        NSRect(x: Constants.UI.menuInset, y: Constants.UI.menuInset + Constants.UI.headerHeight + CGFloat(index) * Constants.UI.rowHeight,
+               width: Constants.UI.windowWidth - Constants.UI.menuInset * 2, height: Constants.UI.rowHeight)
+    }
+
+    /// Slot of the window controls at the start of a row.
+    private func controlFrame(at index: Int, slot: Int) -> NSRect {
+        let row = rowFrame(at: index)
+        return NSRect(x: row.minX + 5 + CGFloat(slot) * 20, y: row.minY, width: 20, height: row.height)
     }
     
     private func setupButtons() {
@@ -305,12 +316,8 @@ class WindowChooserView: NSView {
 
         clearButtonsForRefresh()
         
-        // Remove any existing app icons
-        subviews.forEach { view in
-            if view is NSImageView {
-                view.removeFromSuperview()
-            }
-        }
+        rowIcons.forEach { $0.removeFromSuperview() }
+        rowIcons.removeAll()
         
         for (index, windowInfo) in options.enumerated() {
             /*Logger.debug("Creating button for window:")
@@ -339,26 +346,14 @@ class WindowChooserView: NSView {
                     addSubview(hideButton)
                     hideButtons.append(hideButton)
                     
-                    // Update minimize button state
-                    if let minimizeButton = hideButtons.first(where: { $0.tag == index }) as? MinimizeButton {
-                        var minimizedValue: AnyObject?
-                        let isMinimized = AXUIElementCopyAttributeValue(windowInfo.window, kAXMinimizedAttribute as CFString, &minimizedValue) == .success &&
-                                         (minimizedValue as? Bool == true)
-                        minimizeButton.updateMinimizedState(isMinimized)
-                    }
                 }
                 
                 // Always create window control buttons for actual windows
-                let leftButton = createSideButton(for: windowInfo, at: index, isLeft: true)
-                let centerButton = createSideButton(for: windowInfo, at: index, isLeft: false, isCenter: true)
-                let rightButton = createSideButton(for: windowInfo, at: index, isLeft: false)
-                
-                addSubview(leftButton)
-                addSubview(centerButton)
-                addSubview(rightButton)
-                sideButtons.append(leftButton)
-                sideButtons.append(centerButton)
-                sideButtons.append(rightButton)
+                for (position, action) in [#selector(moveWindowLeft(_:)), #selector(maximizeWindow(_:)), #selector(moveWindowRight(_:))].enumerated() {
+                    let sideButton = createSideButton(for: windowInfo, at: index, position: position, action: action)
+                    addSubview(sideButton)
+                    sideButtons.append(sideButton)
+                }
             }
         }
     }
@@ -413,16 +408,9 @@ class WindowChooserView: NSView {
     
     private func addAppIcon(for windowInfo: WindowInfo, at index: Int, button: NSButton) {
         let iconSize: CGFloat = 16
-        let iconY = frame.height - Constants.UI.titleHeight - CGFloat(index + 1) * Constants.UI.buttonSpacing - Constants.UI.verticalPadding + 
-            (Constants.UI.buttonHeight - iconSize) / 2
-        
-        // Position icon between close and minimize buttons
-        let iconImageView = NSImageView(frame: NSRect(
-            x: Constants.UI.windowPadding + 24,  // Same x position as minimize button
-            y: iconY,
-            width: iconSize,
-            height: iconSize
-        ))
+        let slot = controlFrame(at: index, slot: 1)
+        let iconImageView = NSImageView(frame: NSRect(x: slot.midX - iconSize / 2, y: slot.midY - iconSize / 2,
+                                                      width: iconSize, height: iconSize))
         
         // Try to get app icon from running app
         if let cgWindowID = windowInfo.cgWindowID,
@@ -442,149 +430,64 @@ class WindowChooserView: NSView {
         
         // Configure icon view
         iconImageView.imageScaling = .scaleProportionallyDown
-        iconImageView.wantsLayer = true
-        iconImageView.layer?.cornerRadius = 2
-        iconImageView.layer?.masksToBounds = true
         
         addSubview(iconImageView)
-        
-        // No need to adjust button position since we're using padding in the title
+        rowIcons.append(iconImageView)
     }
     
-    private func createButton(for windowInfo: WindowInfo, at index: Int) -> NSButton {
-        let button = NSButton()
-        
-        // Adjust button width and position based on whether it needs control buttons
-        let buttonWidth: CGFloat
-        let buttonX: CGFloat
-        
-        if windowInfo.isAppElement {
-            // For app elements only
-            buttonWidth = Constants.UI.windowWidth - Constants.UI.windowPadding * 2
-            buttonX = Constants.UI.windowPadding
-        } else {
-            // For all regular windows (both normal and history mode)
-            buttonWidth = Constants.UI.windowWidth - Constants.UI.windowPadding * 2 - 44 - 
-                (Constants.UI.leftSideButtonWidth + Constants.UI.centerButtonWidth + Constants.UI.rightSideButtonWidth + Constants.UI.sideButtonsSpacing * 2) - 8
-            buttonX = 44  // Move right to make room for close button
-        }
-        
-        button.frame = NSRect(
-            x: buttonX,
-            y: frame.height - Constants.UI.titleHeight - CGFloat(index + 1) * Constants.UI.buttonSpacing - Constants.UI.verticalPadding,
-            width: buttonWidth,
-            height: Constants.UI.buttonHeight
-        )
-        
-        configureButton(button, title: windowInfo.name, tag: index)
-        
-        return button
-    }
-    
-    private func createHideButton(for windowInfo: WindowInfo, at index: Int) -> NSButton {
-        let button = MinimizeButton(
-            frame: NSRect(
-                x: Constants.UI.windowPadding + 24,
-                y: frame.height - Constants.UI.titleHeight - CGFloat(index + 1) * Constants.UI.buttonSpacing - Constants.UI.verticalPadding,
-                width: 20,
-                height: Constants.UI.buttonHeight
-            ),
-            tag: index,
-            target: self,
-            action: #selector(hideButtonClicked(_:))
-        )
-        
-        // Check initial minimize state
-        var minimizedValue: AnyObject?
-        if AXUIElementCopyAttributeValue(windowInfo.window, kAXMinimizedAttribute as CFString, &minimizedValue) == .success,
-           let isMinimized = minimizedValue as? Bool {
-            button.updateMinimizedState(isMinimized)
-        }
-        
-        button.wantsLayer = true
-        button.layer?.cornerRadius = 4
-        button.layer?.masksToBounds = true
-        
-        // Add tracking area for hover effect
-        let trackingArea = NSTrackingArea(
-            rect: button.bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: button,
-            userInfo: ["isControlButton": true]  // Mark this as a control button
-        )
-        button.addTrackingArea(trackingArea)
-        
-        return button
-    }
-    
-    private func configureButton(_ button: NSButton, title: String, tag: Int) {
-        // Truncate title if too long
-        let maxTitleLength = isHistoryMode ? 45 : 60  // Shorter titles in history mode
-        let truncatedTitle = title.count > maxTitleLength ? 
-            title.prefix(maxTitleLength) + "..." : 
-            title
-        
-        let windowInfo = options[tag]
-        
-        // Different alignment and padding based on window type and mode
-        if windowInfo.isAppElement {
-            // Center align for app elements
-            button.alignment = .center
-            button.title = String(truncatedTitle)
-        } else {
-            // Left align for normal windows
-            button.alignment = .left
-            
-            // Clear any existing padding first
-            let baseTitle = String(truncatedTitle)
-            
-            if isHistoryMode {
-                // In history mode: more space for app icon
-                let leftPadding = "            "  // 12 spaces for app icon and padding
-                button.title = leftPadding + baseTitle
-            } else {
-                // In normal mode: space for minimize button
-                let leftPadding = "      "  // 6 spaces for minimize button
-                button.title = leftPadding + baseTitle
-            }
-        }
-        
-        button.bezelStyle = .inline
-        button.tag = tag
+    private func createButton(for windowInfo: WindowInfo, at index: Int) -> WindowRowButton {
+        let button = WindowRowButton(frame: rowFrame(at: index))
+        button.tag = index
         button.target = self
         button.action = #selector(buttonClicked(_:))
-        button.wantsLayer = true
-        
+        button.title = windowInfo.name
+        button.alignment = .left
         button.isBordered = false
-        button.font = .systemFont(ofSize: 13.5)
-        
-        // Prevent line wrapping
+        button.setButtonType(.momentaryChange)
         button.lineBreakMode = .byTruncatingTail
-        button.cell?.wraps = false
-        
-        // Check if window is minimized and if it's the topmost window
-        var minimizedValue: AnyObject?
-        let isMinimized = AXUIElementCopyAttributeValue(windowInfo.window, kAXMinimizedAttribute as CFString, &minimizedValue) == .success &&
-                          (minimizedValue as? Bool == true)
-        minimizedStateByTag[tag] = isMinimized
-        
-        // Set initial color based on window state
+        button.titleInsets = titleInsets(isHovered: false, isAppElement: windowInfo.isAppElement)
+        minimizedStateByTag[index] = isMinimized(windowInfo.window)
         applyStoredTextState(to: button)
-        
-        // Add hover effect background
-        button.layer?.cornerRadius = 4
-        button.layer?.masksToBounds = true
+        return button
+    }
+
+    /// Titles use the room of the side buttons while those are hidden.
+    private func titleInsets(isHovered: Bool, isAppElement: Bool) -> (left: CGFloat, right: CGFloat) {
+        let showsSideButtons = isHovered && !isAppElement
+        // Labels pad their text by 2 points, buttons do not.
+        return (Constants.UI.menuTitleX - Constants.UI.menuInset + 2, showsSideButtons ? Constants.UI.sideButtonWidth * 3 + 10 : 10)
+    }
+
+    private func isMinimized(_ window: AXUIElement) -> Bool {
+        var value: AnyObject?
+        return AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &value) == .success && value as? Bool == true
+    }
+
+    private func createHideButton(for windowInfo: WindowInfo, at index: Int) -> WindowControlButton {
+        WindowControlButton(kind: isMinimized(windowInfo.window) ? .restore : .minimize, frame: controlFrame(at: index, slot: 1),
+                            tag: index, target: self, action: #selector(hideButtonClicked(_:)))
+    }
+
+    private func setHoveredRow(_ tag: Int?) {
+        for button in closeButtons + hideButtons { button.isRowHovered = button.tag == tag }
+        for button in sideButtons { button.isHidden = button.tag != tag }
+        for button in buttons {
+            button.titleInsets = titleInsets(isHovered: button.tag == tag, isAppElement: options[safe: button.tag]?.isAppElement ?? false)
+        }
     }
     
     private func updateHoverBackground(for button: NSButton) {
-        hoveredButtonTag = button.tag
+        if hoveredButtonTag != button.tag {
+            hoveredButtonTag = button.tag
+            setHoveredRow(button.tag)
+        }
         let backgroundView: NSView
         if let existingView = hoverBackgroundView {
             backgroundView = existingView
         } else {
             let newView = NSView(frame: .zero)
             newView.wantsLayer = true
-            newView.layer?.cornerRadius = 4
+            newView.layer?.cornerRadius = 7
             newView.layer?.masksToBounds = true
             hoverBackgroundView = newView
             backgroundView = newView
@@ -603,21 +506,11 @@ class WindowChooserView: NSView {
             backgroundView.isHidden = false
         }
 
-        // Resolve hover color via a cached CGColor. NSAppearance lookup +
-        // NSColor → CGColor conversion is otherwise repeated on every
-        // button-to-button hover and shows up as growing latency over time
-        // because each layer mutation queues a redraw.
-        let cachedColor = cachedHoverBackgroundCGColor()
-        if backgroundView.layer?.backgroundColor != cachedColor {
-            backgroundView.layer?.backgroundColor = cachedColor
-        }
+        backgroundView.layer?.backgroundColor = (effectiveAppearance.isDarkMode
+            ? NSColor(white: 1, alpha: 0.14)
+            : NSColor(white: 0, alpha: 0.09)).cgColor
 
-        let newFrame = NSRect(
-            x: 0,
-            y: button.frame.minY,
-            width: self.bounds.width,
-            height: button.frame.height
-        )
+        let newFrame = button.frame.insetBy(dx: 0, dy: 1)
         if backgroundView.frame != newFrame {
             backgroundView.frame = newFrame
         }
@@ -636,20 +529,6 @@ class WindowChooserView: NSView {
             }
             lastHoverRelativeButton = button
         }
-    }
-
-    private func cachedHoverBackgroundCGColor() -> CGColor {
-        let isDark = self.effectiveAppearance.isDarkMode
-        if let cached = hoverBackgroundCGColorCache, cachedHoverBackgroundIsDark == isDark {
-            return cached
-        }
-        let color = isDark ?
-            NSColor(white: 0.3, alpha: 0.8) :
-            NSColor(white: 0.8, alpha: 0.8)
-        let cg = color.cgColor
-        hoverBackgroundCGColorCache = cg
-        cachedHoverBackgroundIsDark = isDark
-        return cg
     }
 
     private func applyHoverEffect(for button: NSButton) {
@@ -673,6 +552,7 @@ class WindowChooserView: NSView {
         CATransaction.commit()
         hoveredButtonTag = nil
         lastScheduledThumbnailTag = nil
+        setHoveredRow(nil)
     }
 
     private func scheduleThumbnailHover(for buttonTag: Int) {
@@ -693,7 +573,7 @@ class WindowChooserView: NSView {
             if thumbnailView == nil {
                 thumbnailView = WindowThumbnailView(
                     targetApp: targetApp,
-                    dockIconCenter: dockIconCenter,
+                    dockAnchor: dockAnchor,
                     options: [windowInfo],
                     windowChooser: self.window?.windowController as? WindowChooserController
                 )
@@ -744,7 +624,7 @@ class WindowChooserView: NSView {
                 if self.thumbnailView == nil {
                     self.thumbnailView = WindowThumbnailView(
                         targetApp: self.targetApp,
-                        dockIconCenter: self.dockIconCenter,
+                        dockAnchor: self.dockAnchor,
                         options: [windowInfo],
                         windowChooser: self.window?.windowController as? WindowChooserController
                     )
@@ -780,7 +660,7 @@ class WindowChooserView: NSView {
             if thumbnailView == nil {
                 thumbnailView = WindowThumbnailView(
                     targetApp: runningApp,
-                    dockIconCenter: dockIconCenter,
+                    dockAnchor: dockAnchor,
                     options: [updatedWindowInfo],
                     windowChooser: self.window?.windowController as? WindowChooserController
                 )
@@ -799,7 +679,7 @@ class WindowChooserView: NSView {
             if thumbnailView == nil {
                 thumbnailView = WindowThumbnailView(
                     targetApp: runningApp,
-                    dockIconCenter: dockIconCenter,
+                    dockAnchor: dockAnchor,
                     options: [windowInfo],
                     windowChooser: self.window?.windowController as? WindowChooserController
                 )
@@ -903,18 +783,6 @@ class WindowChooserView: NSView {
         }
     }
     
-    /*private func handleWindowClick(_ windowInfo: WindowInfo, hideButton: NSButton) {
-        // Show and raise window
-        AXUIElementSetAttributeValue(windowInfo.window, kAXMinimizedAttribute as CFString, false as CFTypeRef)
-        AccessibilityService.shared.raiseWindow(windowInfo: windowInfo, for: targetApp)
-        targetApp.activate(options: [.activateIgnoringOtherApps])
-        
-        // Update UI
-        updateTopmostWindow(windowInfo.window)
-
-        updateHideButton(hideButton)
-    }*/
-    
     private func hasVisibleWindows(for app: NSRunningApplication) -> Bool {
         // Use .optionAll to get all windows including minimized ones
         let windowList = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[CFString: Any]] ?? []
@@ -979,21 +847,6 @@ class WindowChooserView: NSView {
         }
     }
     
-    private func updateHideButton(_ button: NSButton) {
-        button.isEnabled = true
-        button.contentTintColor = Constants.UI.Theme.iconTintColor
-        button.alphaValue = 1.0
-        
-        let trackingArea = NSTrackingArea(
-            rect: button.bounds,
-            options: [.mouseEnteredAndExited, .activeInKeyWindow],
-            owner: button,
-            userInfo: nil
-        )
-        button.addTrackingArea(trackingArea)
-    }
-
-        
     @objc private func hideButtonClicked(_ sender: NSButton) {
         let windowInfo = options[sender.tag]
         let windowController = self.window?.windowController as? WindowChooserController
@@ -1024,7 +877,7 @@ class WindowChooserView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             guard let self = self else { return }
             let updatedWindows = AccessibilityService.shared.listApplicationWindows(for: self.targetApp)
-            windowController?.updateWindows(updatedWindows, for: self.targetApp, at: self.dockIconCenter)
+            windowController?.updateWindows(updatedWindows, for: self.targetApp, at: self.dockAnchor)
         }
     }
 
@@ -1066,145 +919,35 @@ class WindowChooserView: NSView {
         thumbnailView = nil
     }
 
-    private func createCustomBadgeIcon(baseSymbol: String, badgeNumber: String, config: NSImage.SymbolConfiguration) -> NSImage? {
-        // Create the base symbol image with theme-aware color
-        let isDark = self.effectiveAppearance.isDarkMode
-        let symbolConfig = config.applying(.init(paletteColors: [
-            isDark ? .white : NSColor(white: 0.2, alpha: 1.0)
-        ]))
-        
-        guard let baseImage = NSImage(systemSymbolName: baseSymbol, accessibilityDescription: "Base icon")?
-                .withSymbolConfiguration(symbolConfig) else {
-            return nil
-        }
-        
-        let size = NSSize(width: 15, height: 13) // Custom size for the icon with a badge
-        let image = NSImage(size: size)
-        
-        image.lockFocus()
-        baseImage.draw(in: NSRect(origin: .zero, size: size))
-        
-        // Draw the badge text ("2") at the top-right corner with theme-aware color
-        let badgeText = badgeNumber as NSString
-        let textAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 8, weight: .bold),
-            .foregroundColor: Constants.UI.Theme.iconSecondaryTintColor
-        ]
-        
-        let badgeSize = badgeText.size(withAttributes: textAttributes)
-        let badgeOrigin = NSPoint(x: size.width - badgeSize.width - 5, y: size.height - badgeSize.height - 2)
-        badgeText.draw(at: badgeOrigin, withAttributes: textAttributes)
-        
-        image.unlockFocus()
-        return image
-    }
-    
-    // Add new method to create side buttons
-    private func createSideButton(for windowInfo: WindowInfo, at index: Int, isLeft: Bool, isCenter: Bool = false) -> NSButton {
-        let spacing = Constants.UI.sideButtonsSpacing
-        let buttonWidth = Constants.UI.leftSideButtonWidth
-        let totalWidth = buttonWidth * 3 + spacing * 2
-        
-        // Calculate x position based on button type
-        let xPosition: CGFloat
-        if isLeft {
-            xPosition = Constants.UI.windowWidth - Constants.UI.windowPadding - totalWidth
-        } else if isCenter {
-            xPosition = Constants.UI.windowWidth - Constants.UI.windowPadding - buttonWidth * 2 - spacing
-        } else {
-            xPosition = Constants.UI.windowWidth - Constants.UI.windowPadding - buttonWidth
-        }
-        
-        let button = NSButton(frame: NSRect(
-            x: xPosition,
-            y: frame.height - Constants.UI.titleHeight - CGFloat(index + 1) * Constants.UI.buttonSpacing - Constants.UI.verticalPadding,
-            width: buttonWidth,
-            height: Constants.UI.buttonHeight
-        ))
-        
-        // Create button image with larger size
-        let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)  // Keep original size of 11
-
-        let imageName: String
-        let accessibilityDescription: String
-
-        if isCenter {
-            let isOnSecondary = isWindowOnSecondaryDisplay(windowInfo.window)
-            let isMaximized = isWindowMaximized(windowInfo.window)  // Add this line
-            let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-                .applying(.init(paletteColors: [isMaximized ? Constants.UI.Theme.iconTintColor : Constants.UI.Theme.iconSecondaryTintColor]))  // Update this line
-
-            button.title = "" // Ensure no fallback text appears
-
-            if isOnSecondary {
-                // Create custom icon with "2" badge
-                if let badgeIcon = createCustomBadgeIcon(baseSymbol: "square.fill", badgeNumber: "2", config: config) {
-                    button.image = badgeIcon
-                } else {
-                    print("Error: Failed to create custom badge icon")
-                    button.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Error icon")
-                }
-            } else {
-                // Use the plain "square.fill" icon with correct tint
-                if let image = NSImage(systemSymbolName: "square.fill", accessibilityDescription: "Toggle Window Size")?.withSymbolConfiguration(config) {
-                    button.image = image
-                } else {
-                    print("Error: square.fill not supported on this system")
-                    button.image = NSImage(systemSymbolName: "questionmark.circle.fill", accessibilityDescription: "Fallback icon")
-                }
-            }
-            
-            // Set initial color based on maximized state
-            button.contentTintColor = isMaximized ? Constants.UI.Theme.iconTintColor : Constants.UI.Theme.iconSecondaryTintColor
-            accessibilityDescription = isOnSecondary ? "Move to Primary" : "Toggle Window Size"
-        } else {
-            // Use rectangle.lefthalf/righthalf.filled icons instead of chevrons
-            imageName = isLeft ? "rectangle.lefthalf.filled" : "rectangle.righthalf.filled"
-            accessibilityDescription = isLeft ? "Snap Left" : "Snap Right"
-            let image = NSImage(systemSymbolName: imageName, accessibilityDescription: accessibilityDescription)?
-                .withSymbolConfiguration(config)
-            button.image = image
-        }
-
-        // Remove the original image setting code since we're handling it in the conditions above
-        // let image = NSImage(systemSymbolName: imageName, accessibilityDescription: accessibilityDescription)?
-        //     .withSymbolConfiguration(config)
-        // button.image = image
-        
-        // Configure button appearance
-        button.bezelStyle = .inline
+    /// Snap left, maximize and snap right at the end of a row.
+    private func createSideButton(for windowInfo: WindowInfo, at index: Int, position: Int, action: Selector) -> NSButton {
+        let row = rowFrame(at: index)
+        let width = Constants.UI.sideButtonWidth
+        let button = NSButton(frame: NSRect(x: row.maxX - 6 - CGFloat(3 - position) * width, y: row.minY,
+                                            width: width, height: row.height))
         button.isBordered = false
+        button.imagePosition = .imageOnly
         button.tag = index
         button.target = self
-        button.action = isCenter ? #selector(maximizeWindow(_:)) : (isLeft ? #selector(moveWindowLeft(_:)) : #selector(moveWindowRight(_:)))
-        
-        // Configure button layer for background color
-        button.wantsLayer = true
-        button.layer?.cornerRadius = 5.5  // Match minimize button
-        button.layer?.masksToBounds = true
-        button.layer?.backgroundColor = .clear
-        
-        // Set initial color based on window position/state
-        let isInPosition = isCenter ? isWindowMaximized(windowInfo.window) : isWindowInPosition(windowInfo.window, onLeft: isLeft)
-        button.contentTintColor = isInPosition ? 
-            Constants.UI.Theme.iconTintColor : 
-            Constants.UI.Theme.iconSecondaryTintColor
-        
-        // Add tracking area for hover effect
-        let trackingArea = NSTrackingArea(
-            rect: button.bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: button,
-            userInfo: ["isControlButton": true]  // Mark this as a control button
-        )
-        button.addTrackingArea(trackingArea)
-        
-        if windowInfo.isAppElement {
-            // Hide the button for app elements
-            button.isHidden = true
-        }
-        
+        button.action = action
+        button.isHidden = true
+        updateSideButton(button, for: windowInfo.window)
         return button
+    }
+
+    private func updateSideButton(_ button: NSButton, for window: AXUIElement) {
+        let (symbol, label, isActive) = switch button.action {
+        case #selector(moveWindowLeft(_:)):
+            ("rectangle.lefthalf.filled", "Linke Bildschirmhälfte", isWindowInPosition(window, onLeft: true))
+        case #selector(moveWindowRight(_:)):
+            ("rectangle.righthalf.filled", "Rechte Bildschirmhälfte", isWindowInPosition(window, onLeft: false))
+        default:
+            (isWindowOnSecondaryDisplay(window) ? "2.square.fill" : "rectangle.fill", "Bildschirm füllen", isWindowMaximized(window))
+        }
+        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+        button.setAccessibilityLabel(label)
+        button.contentTintColor = isActive ? .controlAccentColor : .secondaryLabelColor
     }
     
     // Add method to check if window is maximized
@@ -1256,28 +999,6 @@ class WindowChooserView: NSView {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 guard let self = self else { return }
                 
-                // Update button state
-                if let button = self.subviews.compactMap({ $0 as? NSButton })
-                    .first(where: { $0.tag == sender.tag && $0.action == #selector(maximizeWindow(_:)) }) {
-                    
-                    let isOnSecondary = self.isWindowOnSecondaryDisplay(window)
-                    let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-                    
-                    if isOnSecondary {
-                        // Create custom icon with "2" badge
-                        if let badgeIcon = self.createCustomBadgeIcon(baseSymbol: "square.fill", badgeNumber: "2", config: config) {
-                            button.image = badgeIcon
-                        }
-                    } else {
-                        if let image = NSImage(systemSymbolName: "square.fill", accessibilityDescription: "Toggle Window Size")?
-                            .withSymbolConfiguration(config) {
-                            button.image = image
-                        }
-                    }
-                    
-                    button.contentTintColor = Constants.UI.Theme.iconTintColor
-                }
-                
                 self.refreshButtons(for: window, at: sender.tag)
                 
                 // Also refresh the entire menu to update all states
@@ -1291,19 +1012,6 @@ class WindowChooserView: NSView {
                 centerWindow(window)
             } else {
                 positionWindow(window, maximize: true, useSecondaryDisplay: false)
-                
-                // Update maximize button icon
-                if let button = self.subviews.compactMap({ $0 as? NSButton })
-                    .first(where: { $0.tag == sender.tag && $0.action == #selector(maximizeWindow(_:)) }) {
-                    
-                    let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-                    let image = NSImage(systemSymbolName: "square.fill", 
-                                      accessibilityDescription: "Toggle Window Size")?
-                        .withSymbolConfiguration(config)
-                    
-                    button.image = image
-                    button.contentTintColor = Constants.UI.Theme.iconTintColor
-                }
             }
         }
     }
@@ -1390,89 +1098,17 @@ class WindowChooserView: NSView {
             // Update all buttons after positioning
             if let index = options.firstIndex(where: { $0.window == window }) {
                 refreshButtons(for: window, at: index)
-                
-                // Also find and update the maximize button specifically
-                if let maximizeButton = self.subviews.compactMap({ $0 as? NSButton })
-                    .first(where: { $0.tag == index && $0.action == #selector(maximizeWindow(_:)) }) {
-                    
-                    // Update maximize button appearance for non-maximized state
-                    let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-                        .applying(.init(paletteColors: [Constants.UI.Theme.iconSecondaryTintColor]))
-                    
-                    if let image = NSImage(systemSymbolName: "square.fill", 
-                                          accessibilityDescription: "Toggle Window Size")?
-                        .withSymbolConfiguration(config) {
-                        maximizeButton.image = image
-                    }
-                    maximizeButton.contentTintColor = Constants.UI.Theme.iconSecondaryTintColor
-                }
             }
         }
     }
     
     // Add new method to refresh all buttons
     private func refreshButtons(for window: AXUIElement, at index: Int) {
-        let buttons = self.subviews.compactMap { $0 as? NSButton }
-        for button in buttons {
-            if button.tag == index {
-                if let minimizeButton = button as? MinimizeButton {
-                    // Get window's minimized state and update button
-                    var minimizedValue: AnyObject?
-                    if AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimizedValue) == .success,
-                       let isMinimized = minimizedValue as? Bool {
-                        minimizeButton.updateMinimizedState(isMinimized)  // Update button state
-                    }
-                } else if button.action == #selector(maximizeWindow(_:)) {
-                    button.contentTintColor = isWindowMaximized(window) ? 
-                        Constants.UI.Theme.iconTintColor : 
-                        Constants.UI.Theme.iconSecondaryTintColor
-                } else if button.action == #selector(moveWindowLeft(_:)) {
-                    button.contentTintColor = isWindowInPosition(window, onLeft: true) ? 
-                        Constants.UI.Theme.iconTintColor : 
-                        Constants.UI.Theme.iconSecondaryTintColor
-                } else if button.action == #selector(moveWindowRight(_:)) {
-                    button.contentTintColor = isWindowInPosition(window, onLeft: false) ? 
-                        Constants.UI.Theme.iconTintColor : 
-                        Constants.UI.Theme.iconSecondaryTintColor
-                } else if button.action == #selector(buttonClicked(_:)) {
-                    // Window title button
-                    button.contentTintColor = window == topmostWindow ? 
-                        Constants.UI.Theme.buttonHighlightColor : 
-                        Constants.UI.Theme.buttonSecondaryTextColor
-                }
-            }
-        }
-        
-        // Force layout update
-        self.needsLayout = true
-        self.window?.contentView?.needsLayout = true
-    }
-    
-    // Add method to update all button colors
-    private func updateButtonColors(for window: AXUIElement) {
-        for (index, windowInfo) in options.enumerated() {
-            if windowInfo.window == window {
-                let buttons = self.subviews.compactMap { $0 as? NSButton }
-                for button in buttons {
-                    if button.tag == index {
-                        if button.action == #selector(moveWindowLeft(_:)) {
-                            button.contentTintColor = isWindowInPosition(window, onLeft: true) ? 
-                                Constants.UI.Theme.iconTintColor : 
-                                Constants.UI.Theme.iconSecondaryTintColor
-                        } else if button.action == #selector(moveWindowRight(_:)) {
-                            button.contentTintColor = isWindowInPosition(window, onLeft: false) ? 
-                                Constants.UI.Theme.iconTintColor : 
-                                Constants.UI.Theme.iconSecondaryTintColor
-                        } else if button.action == #selector(maximizeWindow(_:)) {
-                            button.contentTintColor = isWindowMaximized(window) ? 
-                                Constants.UI.Theme.iconTintColor : 
-                                Constants.UI.Theme.iconSecondaryTintColor
-                        }
-                    }
-                }
-                break
-            }
-        }
+        let minimized = isMinimized(window)
+        minimizedStateByTag[index] = minimized
+        hideButtons.first { $0.tag == index }?.kind = minimized ? .restore : .minimize
+        sideButtons.filter { $0.tag == index }.forEach { updateSideButton($0, for: window) }
+        buttons.first { $0.tag == index }.map(applyStoredTextState)
     }
     
     // Add helper method to WindowChooserView to check window position
@@ -1582,49 +1218,6 @@ class WindowChooserView: NSView {
     }
     
     // Add method to update button image and color
-    private func updateMaximizeButton(for window: AXUIElement, at index: Int) {
-        let buttons = self.subviews.compactMap { $0 as? NSButton }
-        for button in buttons {
-            if button.tag == index && button.action == #selector(maximizeWindow(_:)) {
-                // Check if window is on secondary display
-                let isOnSecondary = isWindowOnSecondaryDisplay(window)
-                
-                // Update button image
-                let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .regular)
-                let imageName = isOnSecondary ? "2.square.fill" : "square.fill"
-                let accessibilityDescription = isOnSecondary ? "Maximize on Primary" : "Maximize"
-                let image = NSImage(systemSymbolName: imageName, accessibilityDescription: accessibilityDescription)?
-                    .withSymbolConfiguration(config)
-                
-                button.image = image
-                
-                // Update color based on maximized state
-                let isMaximized = isWindowMaximized(window)
-                button.contentTintColor = isMaximized ? .white : NSColor.tertiaryLabelColor
-            }
-        }
-    }
-    
-    // Add method to update topmost window state
-    /*private func updateTopmostWindow(_ window: AXUIElement) {
-        topmostWindow = window
-        
-        // Refresh all window buttons
-        for (index, windowInfo) in options.enumerated() {
-            let buttons = self.subviews.compactMap { $0 as? NSButton }
-            for button in buttons {
-                if button.tag == index {
-                    if button.action == #selector(buttonClicked(_:)) {
-                        // Update window button color based on topmost state
-                        button.contentTintColor = windowInfo.window == topmostWindow ? 
-                            Constants.UI.Theme.buttonHighlightColor : 
-                            Constants.UI.Theme.buttonSecondaryTextColor
-                    }
-                }
-            }
-        }
-    }*/
-    
     // Add new method to center window
     private func centerWindow(_ window: AXUIElement) {
         guard let screen = NSScreen.main else { return }
@@ -1649,21 +1242,6 @@ class WindowChooserView: NSView {
         var position = CGPoint(x: centerX, y: centerY)
         if let positionValue = AXValueCreate(.cgPoint, &position) {
             AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positionValue)
-        }
-        
-        // Update button state and icon
-        if let index = options.firstIndex(where: { $0.window == window }),
-           let button = self.subviews.compactMap({ $0 as? NSButton })
-            .first(where: { $0.tag == index && $0.action == #selector(maximizeWindow(_:)) }) {
-            
-            // Update to regular square icon
-            let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-            let image = NSImage(systemSymbolName: "square.fill", 
-                              accessibilityDescription: "Toggle Window Size")?
-                .withSymbolConfiguration(config)
-            
-            button.image = image
-            button.contentTintColor = Constants.UI.Theme.iconSecondaryTintColor
         }
         
         // Update other buttons
@@ -1698,10 +1276,10 @@ class WindowChooserView: NSView {
                     
                     // Reopen window chooser after another short delay
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        if let (_, _, iconCenter) = DockService.shared.findAppUnderCursor(at: NSEvent.mouseLocation) {
+                        if let (_, _, dockAnchor) = DockService.shared.findAppUnderMouse() {
                             let updatedWindows = AccessibilityService.shared.listApplicationWindows(for: self.targetApp)
                             if !updatedWindows.isEmpty {
-                                windowController?.updateWindows(updatedWindows, for: self.targetApp, at: iconCenter)
+                                windowController?.updateWindows(updatedWindows, for: self.targetApp, at: dockAnchor)
                                 windowController?.window?.makeKeyAndOrderFront(nil)
                             }
                         }
@@ -1725,10 +1303,10 @@ class WindowChooserView: NSView {
                         
                         // Reopen window chooser after another short delay
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                            if let (_, _, iconCenter) = DockService.shared.findAppUnderCursor(at: NSEvent.mouseLocation) {
+                            if let (_, _, dockAnchor) = DockService.shared.findAppUnderMouse() {
                                 let updatedWindows = AccessibilityService.shared.listApplicationWindows(for: self.targetApp)
                                 if !updatedWindows.isEmpty {
-                                    windowController?.updateWindows(updatedWindows, for: self.targetApp, at: iconCenter)
+                                    windowController?.updateWindows(updatedWindows, for: self.targetApp, at: dockAnchor)
                                     windowController?.window?.makeKeyAndOrderFront(nil)
                                 }
                             }
@@ -1740,18 +1318,11 @@ class WindowChooserView: NSView {
     }
     
     // Move createCloseButton back inside WindowChooserView
-    private func createCloseButton(for windowInfo: WindowInfo, at index: Int) -> NSButton {
-        return CloseButton(
-            frame: NSRect(
-                x: Constants.UI.windowPadding,
-                y: frame.height - Constants.UI.titleHeight - CGFloat(index + 1) * Constants.UI.buttonSpacing - Constants.UI.verticalPadding,
-                width: 20,
-                height: Constants.UI.buttonHeight
-            ),
-            tag: index,
-            target: self,
-            action: #selector(closeButtonClicked(_:))
-        )
+    private func createCloseButton(for windowInfo: WindowInfo, at index: Int) -> WindowControlButton {
+        let button = WindowControlButton(kind: .close, frame: controlFrame(at: index, slot: 0),
+                                         tag: index, target: self, action: #selector(closeButtonClicked(_:)))
+        if windowInfo.isAppElement { button.setAccessibilityLabel("App beenden") }
+        return button
     }
 
     private func hasSameWindowOrdering(as windows: [WindowInfo]) -> Bool {
@@ -1776,7 +1347,7 @@ class WindowChooserView: NSView {
             self.isHistoryMode = false
             
             // Also update title immediately
-            titleField.stringValue = targetApp.localizedName ?? "Unknown"
+            updateTitle(targetApp.localizedName ?? "Unknown")
         }
         
         // Use static method to filter and sort
@@ -1818,7 +1389,7 @@ class WindowChooserView: NSView {
             if thumbnailView == nil {
                 thumbnailView = WindowThumbnailView(
                     targetApp: targetApp,
-                    dockIconCenter: dockIconCenter,
+                    dockAnchor: dockAnchor,
                     options: self.options,
                     windowChooser: self.window?.windowController as? WindowChooserController
                 )
@@ -1828,21 +1399,6 @@ class WindowChooserView: NSView {
             }
         }
     }
-
-    // Add helper method to update a single window's state
-    /*func updateWindowState(_ window: AXUIElement, isMinimized: Bool) {
-        if let index = options.firstIndex(where: { $0.window == window }) {
-            if let button = buttons.first(where: { $0.tag == index }) {
-                button.contentTintColor = isMinimized ? 
-                    Constants.UI.Theme.minimizedTextColor : 
-                    Constants.UI.Theme.primaryTextColor
-            }
-            
-            if let minimizeButton = hideButtons.first(where: { $0.tag == index }) as? MinimizeButton {
-                minimizeButton.updateMinimizedState(isMinimized)
-            }
-        }
-    }*/
 
     func cleanup() {
         clearHoverEffect()
@@ -1916,13 +1472,7 @@ class WindowChooserView: NSView {
     // Add new method to update button states
     private func updateButtonStates() {
         for (index, windowInfo) in options.enumerated() {
-            if let button = buttons.first(where: { $0.tag == index }) {
-                var minimizedValue: AnyObject?
-                let isMinimized = AXUIElementCopyAttributeValue(windowInfo.window, kAXMinimizedAttribute as CFString, &minimizedValue) == .success &&
-                                 (minimizedValue as? Bool == true)
-                minimizedStateByTag[index] = isMinimized
-                applyStoredTextState(to: button)
-            }
+            refreshButtons(for: windowInfo.window, at: index)
         }
     }
 
@@ -1957,19 +1507,9 @@ class WindowChooserView: NSView {
     }
 
     private func applyStoredTextState(to button: NSButton) {
-        let isMinimized = minimizedStateByTag[button.tag] ?? false
-
-        if isHistoryMode && button.tag == 0 {
-            button.contentTintColor = Constants.UI.Theme.primaryTextColor
-        } else if isMinimized {
-            button.contentTintColor = Constants.UI.Theme.minimizedTextColor
-        } else if !isHistoryMode,
-                  let windowInfo = options[safe: button.tag],
-                  windowInfo.window == topmostWindow {
-            button.contentTintColor = Constants.UI.Theme.primaryTextColor
-        } else {
-            button.contentTintColor = Constants.UI.Theme.secondaryTextColor
-        }
+        let isMain = !isHistoryMode && options[safe: button.tag]?.window == topmostWindow
+        button.font = .systemFont(ofSize: NSFont.systemFontSize, weight: isMain ? .medium : .regular)
+        button.contentTintColor = minimizedStateByTag[button.tag] == true ? .secondaryLabelColor : .labelColor
     }
 
     func configureForMode(_ mode: WindowChooserMode) {
@@ -2100,7 +1640,7 @@ class WindowChooserView: NSView {
                     if thumbnailView == nil {
                         thumbnailView = WindowThumbnailView(
                             targetApp: runningApp,
-                            dockIconCenter: dockIconCenter,
+                            dockAnchor: dockAnchor,
                             options: [updatedWindowInfo],
                             windowChooser: self.window?.windowController as? WindowChooserController
                         )
@@ -2117,7 +1657,7 @@ class WindowChooserView: NSView {
                         if thumbnailView == nil {
                             thumbnailView = WindowThumbnailView(
                                 targetApp: runningApp,
-                                dockIconCenter: dockIconCenter,
+                                dockAnchor: dockAnchor,
                                 options: [windowInfo],
                                 windowChooser: self.window?.windowController as? WindowChooserController
                             )
@@ -2135,7 +1675,7 @@ class WindowChooserView: NSView {
                     if thumbnailView == nil {
                         thumbnailView = WindowThumbnailView(
                             targetApp: targetApp,
-                            dockIconCenter: dockIconCenter,
+                            dockAnchor: dockAnchor,
                             options: [windowInfo],
                             windowChooser: self.window?.windowController as? WindowChooserController
                         )

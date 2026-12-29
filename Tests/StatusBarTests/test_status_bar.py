@@ -1,12 +1,14 @@
 """Opt-in macOS 27 integration: DOCKAPP_TEST_STATUS_BAR=1 python3 Tests/StatusBarTests/test_status_bar.py.
 
 Requires Accessibility for the invoking terminal. Creates temporary status items,
-briefly applies native visibility restrictions, then restores the menu bar.
+briefly applies native visibility restrictions, then restores the menu bar. The test app
+is installed in /Applications meanwhile: macOS attributes status items only to apps there.
 """
 import os
 import pathlib
 import plistlib
 import subprocess
+import shutil
 import tempfile
 import unittest
 
@@ -18,7 +20,8 @@ class StatusBarTests(unittest.TestCase):
         sources = repo / "Sources/DockAppToggler"
         with tempfile.TemporaryDirectory(prefix="dockapp-tray-test-") as directory:
             root = pathlib.Path(directory)
-            app = root / "TrayTest.app"
+            app = pathlib.Path("/Applications") / f"DockAppToggler Tray Test {os.getpid()}.app"
+            self.addCleanup(shutil.rmtree, app, ignore_errors=True)
             binary = app / "Contents/MacOS/TrayTest"
             binary.parent.mkdir(parents=True)
             (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
@@ -44,7 +47,7 @@ class StatusBarTests(unittest.TestCase):
                 ]], str(bridge), "-o", str(binary),
             ], check=True, text=True)
             subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True, capture_output=True)
-            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=35)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=45)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("PASS: collapse, expand, rapid toggles, stop, editing", result.stdout)
 
