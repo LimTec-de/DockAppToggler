@@ -69,8 +69,8 @@ class DockWatcher: NSObject, NSMenuDelegate {
     }
     
     // Cross-thread state for event tap callback filtering (reduces MainActor dispatch overhead)
-    /// Limits Dock hit-testing to 20 Hz. Only touched on the main thread, where the event tap runs.
-    nonisolated(unsafe) private var _moveThrottle = TrailingThrottle(interval: 0.05)
+    /// Limits Dock hit-testing to 50 Hz. Only touched on the main thread, where the event tap runs.
+    nonisolated(unsafe) private var _moveThrottle = TrailingThrottle(interval: 0.02)
     nonisolated(unsafe) private var _lastChooserHoverTickUnsafe: TimeInterval = 0
     nonisolated(unsafe) private var _lastEventTimeUnsafe: TimeInterval = 0
     nonisolated(unsafe) private var _isChooserVisibleUnsafe: Bool = false
@@ -114,12 +114,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
     // Add currentApp property
     @MainActor private var currentApp: NSRunningApplication?
     @MainActor private let dockHold = DockHold()
-    @MainActor private var chooserRequestSequence: UInt64 = 0
-    /// In-flight accessibility task issued for the most recent dock-hover.
-    /// Cancelling it as soon as the user moves to another icon prevents the
-    /// AX daemon from chewing through queries whose results we already
-    /// throw away (cascade across multiple icons during a swipe).
-    @MainActor private var inflightChooserTask: Task<Void, Never>?
 
     private var isMouseOverDock: Bool = false
     private var cleanupTimer: Timer?
@@ -633,7 +627,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
                         }
                     }
 
-                    // Dock-hit-test path: heavier work, throttle to 20 Hz.
+                    // Dock-hit-test path: heavier work, throttled.
                     switch watcher._moveThrottle.submit(at: now) {
                     case .process:
                         break
@@ -1033,83 +1027,14 @@ class DockWatcher: NSObject, NSMenuDelegate {
                                     (lastProcessedApp?.bundleIdentifier != app.bundleIdentifier)
 
             if shouldReloadWindows {
-                chooserRequestSequence &+= 1
-                let requestSequence = chooserRequestSequence
-                // Cancel any in-flight accessibility query whose result we
-                // are about to discard anyway. During a fast swipe across
-                // several dock icons this stops the AX daemon from queueing
-                // up multiple full window enumerations in a row.
-                inflightChooserTask?.cancel()
-                inflightChooserTask = Task { [weak self] in
-                    let detached = Task.detached(priority: .userInitiated) {
-                        await AccessibilityService.shared.listApplicationWindows(for: app)
-                    }
-                    let windows: [WindowInfo]
-                    if Task.isCancelled {
-                        detached.cancel()
-                        return
-                    }
-                    windows = await detached.value
-                    if Task.isCancelled { return }
-
-                    await MainActor.run {
-                        guard let self else { return }
-                        guard self.chooserRequestSequence == requestSequence else {
-                            Logger.perf(
-                                "chooser",
-                                "discard stale chooser request seq=\(requestSequence) latest=\(self.chooserRequestSequence) app=\(app.localizedName ?? "Unknown")"
-                            )
-                            return
-                        }
-
-                        // Let displayWindowSelector decide between reusing the
-                        // existing chooser window (sliding it to the new dock
-                        // icon, possibly with a fresh inner view for a new
-                        // app) or creating one from scratch when there is no
-                        // chooser yet.
-                        if self.windowChooser == nil {
-                            if !windows.isEmpty {
-                                Logger.debug("Creating new window chooser for \(app.isActive ? "active" : "hidden") app")
-                                self.displayWindowSelector(for: app, at: dockAnchor, windows: windows)
-                            }
-                        } else if !windows.isEmpty {
-                            autoreleasepool {
-                                Logger.debug("Updating existing chooser for \(app.isActive ? "active" : "hidden") app")
-                                self.displayWindowSelector(for: app, at: dockAnchor, windows: windows)
-                            }
-                        }
-
-                        self.lastProcessedApp = app
-                        self.lastProcessedWindows = windows
-                        self.lastProcessedTime = currentTime
-                        self.lastHoveredApp = app
-                        self.currentApp = app
-                        if self.chooserRequestSequence == requestSequence {
-                            self.inflightChooserTask = nil
-                        }
-                    }
-                }
-            } /*else if app != lastHoveredApp {
-                // Only update position for different app
-                if let (_, _, dockAnchor) = dockCheckResult {
-                    if !app.isActive && windowChooser == nil {
-                        // For hidden apps, always create a new chooser
-                        Logger.debug("Creating new chooser for hidden app on hover")
-                        Task {
-                            let windows = await AccessibilityService.shared.listApplicationWindows(for: app)
-                            if !windows.isEmpty {
-                                displayWindowSelector(for: app, at: dockAnchor, windows: windows)
-                            }
-                        }
-                    } else {
-                        autoreleasepool {
-                            windowChooser?.updatePosition(dockAnchor)
-                            windowChooser?.window?.makeKeyAndOrderFront(nil)
-                        }
-                    }
-                    lastHoveredApp = app
-                }
-            }*/
+                let windows = AccessibilityService.shared.listApplicationWindows(for: app)
+                displayWindowSelector(for: app, at: dockAnchor, windows: windows)
+                lastProcessedApp = app
+                lastProcessedWindows = windows
+                lastProcessedTime = currentTime
+                lastHoveredApp = app
+                currentApp = app
+            }
         } else {
             // Mouse not over dock or chooser
             if !isOverChooserArea {
@@ -1133,11 +1058,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
     }
     
     @MainActor private func dismissChooserAndThumbnail() {
-        // Also without a chooser: a window list that arrives after the pointer left the Dock must not open one.
-        inflightChooserTask?.cancel()
-        inflightChooserTask = nil
-        chooserRequestSequence &+= 1
-
         guard windowChooser != nil else { return }
         Logger.perf(
             "chooser",

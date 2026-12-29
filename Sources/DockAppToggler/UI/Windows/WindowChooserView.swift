@@ -138,6 +138,11 @@ class WindowChooserView: NSView {
                 return true
             }
             
+            // The listing that produced this entry already read the size.
+            if let size = windowInfo.size {
+                return size.width >= 200 && size.height >= 200
+            }
+
             // For regular windows, check size
             var pid: pid_t = 0
             if AXUIElementGetPid(windowInfo.window, &pid) == .success {
@@ -181,17 +186,17 @@ class WindowChooserView: NSView {
         
         Logger.debug("Windows after size filtering: \(filteredWindows.count)")
         
-        // Get recent windows for this app
-        let recentWindows = WindowHistory.shared.getRecentWindows(for: app.bundleIdentifier ?? "")
-        let recentWindowIds = Set(recentWindows.compactMap { $0.cgWindowID })
+        // Recently used windows (front to back); only their IDs matter here.
+        let recentWindowIDList = WindowHistory.shared.recentWindowIDs()
+        let recentWindowIds = Set(recentWindowIDList)
         
         // Sort windows based on history mode
         if isHistory {
             // In history mode, sort purely by recency (newest first)
             return filteredWindows.sorted { win1, win2 in
                 // Get indices from recent windows list for sorting
-                let index1 = recentWindows.firstIndex { $0.cgWindowID == win1.cgWindowID } ?? Int.max
-                let index2 = recentWindows.firstIndex { $0.cgWindowID == win2.cgWindowID } ?? Int.max
+                let index1 = win1.cgWindowID.flatMap { recentWindowIDList.firstIndex(of: $0) } ?? Int.max
+                let index2 = win2.cgWindowID.flatMap { recentWindowIDList.firstIndex(of: $0) } ?? Int.max
                 return index1 < index2
             }
         } else {
@@ -446,7 +451,7 @@ class WindowChooserView: NSView {
         button.setButtonType(.momentaryChange)
         button.lineBreakMode = .byTruncatingTail
         button.titleInsets = titleInsets(isHovered: false, isAppElement: windowInfo.isAppElement)
-        minimizedStateByTag[index] = isMinimized(windowInfo.window)
+        minimizedStateByTag[index] = !windowInfo.isAppElement && isMinimized(windowInfo.window)
         applyStoredTextState(to: button)
         return button
     }
@@ -464,11 +469,13 @@ class WindowChooserView: NSView {
     }
 
     private func createHideButton(for windowInfo: WindowInfo, at index: Int) -> WindowControlButton {
-        WindowControlButton(kind: isMinimized(windowInfo.window) ? .restore : .minimize, frame: controlFrame(at: index, slot: 1),
+        WindowControlButton(kind: minimizedStateByTag[index] == true ? .restore : .minimize, frame: controlFrame(at: index, slot: 1),
                             tag: index, target: self, action: #selector(hideButtonClicked(_:)))
     }
 
     private func setHoveredRow(_ tag: Int?) {
+        // Reading a window's position takes time, so it waits until its buttons show.
+        if let tag { updateSideButtons(at: tag) }
         for button in closeButtons + hideButtons { button.isRowHovered = button.tag == tag }
         for button in sideButtons { button.isHidden = button.tag != tag }
         for button in buttons {
@@ -931,56 +938,34 @@ class WindowChooserView: NSView {
         button.target = self
         button.action = action
         button.isHidden = true
-        updateSideButton(button, for: windowInfo.window)
         return button
     }
 
-    private func updateSideButton(_ button: NSButton, for window: AXUIElement) {
-        let (symbol, label, isActive) = switch button.action {
-        case #selector(moveWindowLeft(_:)):
-            ("rectangle.lefthalf.filled", "Linke Bildschirmhälfte", isWindowInPosition(window, onLeft: true))
-        case #selector(moveWindowRight(_:)):
-            ("rectangle.righthalf.filled", "Rechte Bildschirmhälfte", isWindowInPosition(window, onLeft: false))
-        default:
-            (isWindowOnSecondaryDisplay(window) ? "2.square.fill" : "rectangle.fill", "Bildschirm füllen", isWindowMaximized(window))
+    private func updateSideButtons(at index: Int) {
+        let rowButtons = sideButtons.filter { $0.tag == index }
+        guard !rowButtons.isEmpty, let window = options[safe: index]?.window else { return }
+        let frame = getWindowFrame(window)
+        for button in rowButtons {
+            let (symbol, label, isActive) = switch button.action {
+            case #selector(moveWindowLeft(_:)):
+                ("rectangle.lefthalf.filled", "Linke Bildschirmhälfte", frame.map { isSnapped($0, onLeft: true) } ?? false)
+            case #selector(moveWindowRight(_:)):
+                ("rectangle.righthalf.filled", "Rechte Bildschirmhälfte", frame.map { isSnapped($0, onLeft: false) } ?? false)
+            default:
+                (frame.map(isOnSecondaryDisplay) ?? false ? "2.square.fill" : "rectangle.fill", "Bildschirm füllen",
+                 frame.map(isMaximized) ?? false)
+            }
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+                .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
+            button.setAccessibilityLabel(label)
+            button.contentTintColor = isActive ? .controlAccentColor : .secondaryLabelColor
         }
-        button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .regular))
-        button.setAccessibilityLabel(label)
-        button.contentTintColor = isActive ? .controlAccentColor : .secondaryLabelColor
     }
     
-    // Add method to check if window is maximized
-    private func isWindowMaximized(_ window: AXUIElement) -> Bool {
-        guard let screen = NSScreen.main else { return false }
-        
-        var positionValue: AnyObject?
-        var sizeValue: AnyObject?
-        var position = CGPoint.zero
-        var size = CGSize.zero
-        
-        if AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &positionValue) == .success,
-           let cfPosition = positionValue,
-           CFGetTypeID(cfPosition) == AXValueGetTypeID(),
-           AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeValue) == .success,
-           let cfSize = sizeValue,
-           CFGetTypeID(cfSize) == AXValueGetTypeID() {
-            let posRef = cfPosition as! AXValue
-            let sizeRef = cfSize as! AXValue
-            AXValueGetValue(posRef, .cgPoint, &position)
-            AXValueGetValue(sizeRef, .cgSize, &size)
-            
-            let visibleFrame = screen.visibleFrame
-            
-            // Calculate window coverage percentage
-            let windowArea = size.width * size.height
-            let screenArea = visibleFrame.width * visibleFrame.height
-            let coveragePercentage = (windowArea / screenArea) * 100
-            
-            // Consider window maximized if it covers more than 80% of screen space
-            return coveragePercentage > 80
-        }
-        return false
+    /// Whether the window covers more than 80% of the screen.
+    private func isMaximized(_ windowFrame: CGRect) -> Bool {
+        guard let visibleFrame = NSScreen.main?.visibleFrame else { return false }
+        return windowFrame.width * windowFrame.height > visibleFrame.width * visibleFrame.height * 0.8
     }
     
     // Add maximize window action
@@ -1008,7 +993,7 @@ class WindowChooserView: NSView {
             }
         } else {
             // Single click behavior
-            if isWindowMaximized(window) {
+            if getWindowFrame(window).map(isMaximized) ?? false {
                 centerWindow(window)
             } else {
                 positionWindow(window, maximize: true, useSecondaryDisplay: false)
@@ -1107,51 +1092,16 @@ class WindowChooserView: NSView {
         let minimized = isMinimized(window)
         minimizedStateByTag[index] = minimized
         hideButtons.first { $0.tag == index }?.kind = minimized ? .restore : .minimize
-        sideButtons.filter { $0.tag == index }.forEach { updateSideButton($0, for: window) }
+        if hoveredButtonTag == index { updateSideButtons(at: index) }
         buttons.first { $0.tag == index }.map(applyStoredTextState)
     }
     
-    // Add helper method to WindowChooserView to check window position
-    private func isWindowInPosition(_ window: AXUIElement, onLeft: Bool) -> Bool {
-        guard let screen = NSScreen.main else { return false }
-        
-        var positionValue: AnyObject?
-        var sizeValue: AnyObject?
-        var position = CGPoint.zero
-        var size = CGSize.zero
-        
-        if AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &positionValue) == .success,
-           let cfPosition = positionValue,
-           CFGetTypeID(cfPosition) == AXValueGetTypeID(),
-           AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeValue) == .success,
-           let cfSize = sizeValue,
-           CFGetTypeID(cfSize) == AXValueGetTypeID() {
-            let posRef = cfPosition as! AXValue
-            let sizeRef = cfSize as! AXValue
-            AXValueGetValue(posRef, .cgPoint, &position)
-            AXValueGetValue(sizeRef, .cgSize, &size)
-            
-            let visibleFrame = screen.visibleFrame
-            let margin = Constants.UI.screenEdgeMargin
-            let expectedWidth = (visibleFrame.width - (margin * 3)) / 2
-            
-            // Calculate expected positions
-            let leftPosition = visibleFrame.minX + margin
-            let rightPosition = visibleFrame.maxX - expectedWidth - margin
-            
-            // Increase tolerance for position and size checks
-            let tolerance: CGFloat = 10.0  // Increased from 5.0
-            let widthTolerance: CGFloat = 20.0  // Separate tolerance for width
-            
-            let isExpectedWidth = abs(size.width - expectedWidth) < widthTolerance
-            
-            if onLeft {
-                return abs(position.x - leftPosition) < tolerance && isExpectedWidth
-            } else {
-                return abs(position.x - rightPosition) < tolerance && isExpectedWidth
-            }
-        }
-        return false
+    private func isSnapped(_ windowFrame: CGRect, onLeft: Bool) -> Bool {
+        guard let visibleFrame = NSScreen.main?.visibleFrame else { return false }
+        let margin = Constants.UI.screenEdgeMargin
+        let expectedWidth = (visibleFrame.width - (margin * 3)) / 2
+        let expectedX = onLeft ? visibleFrame.minX + margin : visibleFrame.maxX - expectedWidth - margin
+        return abs(windowFrame.minX - expectedX) < 10 && abs(windowFrame.width - expectedWidth) < 20
     }
     
     @objc private func moveWindowLeft(_ sender: NSButton) {
@@ -1172,25 +1122,9 @@ class WindowChooserView: NSView {
         }
     }
     
-    // Add method to check if window is on secondary display
-    private func isWindowOnSecondaryDisplay(_ window: AXUIElement) -> Bool {
-        guard NSScreen.screens.count > 1,
-              let mainScreen = NSScreen.main,
-              let windowFrame = getWindowFrame(window) else {
-            return false
-        }
-        
-        let windowCenter = CGPoint(
-            x: windowFrame.midX,
-            y: windowFrame.midY
-        )
-        
-        // Check if window center is on any non-main screen
-        return NSScreen.screens
-            .filter { $0 != mainScreen }
-            .contains { screen in
-                screen.frame.contains(windowCenter)
-            }
+    private func isOnSecondaryDisplay(_ windowFrame: CGRect) -> Bool {
+        let center = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
+        return NSScreen.screens.contains { $0 != NSScreen.main && $0.frame.contains(center) }
     }
     
     // Add helper to get window frame

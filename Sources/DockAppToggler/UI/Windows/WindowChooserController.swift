@@ -397,26 +397,9 @@ class WindowChooserController: NSWindowController {
         
         let newFrame = dockFrame(size: window.frame.size, anchor: dockAnchor)
 
-        // Slide the window when it visibly moves to a neighboring dock icon
-        // (a small jitter still snaps so we don't pay an animation cost for
-        // every pixel update).
-        let currentOrigin = window.frame.origin
-        let dx = abs(currentOrigin.x - newFrame.origin.x)
-        let dy = abs(currentOrigin.y - newFrame.origin.y)
-        let isSignificantMove = dx > 4 || dy > 4
-
-        if window.isVisible && isSignificantMove {
-            window.alphaValue = 1.0
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.12
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                context.allowsImplicitAnimation = true
-                window.animator().setFrame(newFrame, display: true)
-            }
-        } else {
-            window.setFrame(newFrame, display: true)
-            window.alphaValue = 1.0
-        }
+        // No slide animation: it would trail behind a pointer that moves along the Dock.
+        window.setFrame(newFrame, display: true)
+        window.alphaValue = 1.0
 
         DispatchQueue.main.async { [weak self] in
             self?.chooserView?.syncHoverToCurrentMouseLocation()

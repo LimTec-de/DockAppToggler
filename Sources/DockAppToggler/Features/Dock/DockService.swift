@@ -21,6 +21,7 @@ private func CoreDockGetOrientationAndPinning(_ orientation: UnsafeMutablePointe
 class DockService {
     static let shared = DockService()
     private let workspace = NSWorkspace.shared
+    private var cachedDockProcess: NSRunningApplication?
     
     private init() {}
     
@@ -79,7 +80,12 @@ class DockService {
     }
     
     func findDockProcess() -> NSRunningApplication? {
-        return workspace.runningApplications.first(where: { $0.bundleIdentifier == Constants.Identifiers.dockBundleID })
+        // The Dock only changes when it is relaunched.
+        if let cachedDockProcess, !cachedDockProcess.isTerminated {
+            return cachedDockProcess
+        }
+        cachedDockProcess = workspace.runningApplications.first(where: { $0.bundleIdentifier == Constants.Identifiers.dockBundleID })
+        return cachedDockProcess
     }
 
     /// Takes a point in event coordinates (origin top left).
