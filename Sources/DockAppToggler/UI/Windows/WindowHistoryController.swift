@@ -92,9 +92,6 @@ class WindowHistoryController: NSWindowController {
         guard let window = window else { return }
         
         let visualEffect = BubbleVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        visualEffect.material = .menu
-        visualEffect.state = .active
-        visualEffect.wantsLayer = true
         visualEffect.showsArrow = false  // Disable arrow for history window
         
         window.contentView = visualEffect
@@ -108,7 +105,7 @@ class WindowHistoryController: NSWindowController {
             windows: windows,
             appName: "Recent Windows",
             app: app,
-            iconCenter: .zero,
+            dockAnchor: .zero,
             callback: callback
         )
         

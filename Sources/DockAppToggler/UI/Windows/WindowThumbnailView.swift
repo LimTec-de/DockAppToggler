@@ -132,7 +132,7 @@ class WindowThumbnailView {
         let sharingDetected: Bool
     }
     
-    private let dockIconCenter: NSPoint
+    private let dockAnchor: NSPoint
     private var targetApp: NSRunningApplication
     private let titleHeight: CGFloat = 24
     private var options: [WindowInfo]
@@ -365,9 +365,9 @@ class WindowThumbnailView {
         view.identifier = Self.previewContainerStyledIdentifier
     }
     
-    init(targetApp: NSRunningApplication, dockIconCenter: NSPoint, options: [WindowInfo], windowChooser: WindowChooserController?) {
+    init(targetApp: NSRunningApplication, dockAnchor: NSPoint, options: [WindowInfo], windowChooser: WindowChooserController?) {
         self.targetApp = targetApp
-        self.dockIconCenter = dockIconCenter
+        self.dockAnchor = dockAnchor
         self.options = options
         self.windowChooser = windowChooser
         
@@ -1377,8 +1377,8 @@ class WindowThumbnailView {
 
             // Check the cheap hover regions before doing an expensive Dock AX hit-test.
             var isOverMenu = false
-            if let chooserWindow = self.windowChooser?.window {
-                isOverMenu = NSPointInRect(mouseLocation, chooserWindow.frame)
+            if let chooserFrame = self.windowChooser?.targetFrame {
+                isOverMenu = NSPointInRect(mouseLocation, chooserFrame)
             }
 
             var isOverThumbnail = false
@@ -1395,12 +1395,8 @@ class WindowThumbnailView {
                 return
             }
 
-            // Convert from global bottom-left coordinates to the coordinate space expected by Dock hit testing.
-            let flippedY = screen.frame.maxY - mouseLocation.y
-            let dockMouseLocation = CGPoint(x: mouseLocation.x, y: flippedY)
-            
             // Check if mouse is over any dock icon (important while moving between apps)
-            let dockResult = DockService.shared.findAppUnderCursor(at: dockMouseLocation)
+            let dockResult = DockService.shared.findAppUnderMouse()
             let isOverAnyDockIcon = dockResult != nil
             let isInDockTransitionArea = self.isMouseInDockTransitionArea(mouseLocation, on: screen)
 
@@ -1428,17 +1424,8 @@ class WindowThumbnailView {
     }
 
     private func isMouseInDockTransitionArea(_ mouseLocation: CGPoint, on screen: NSScreen) -> Bool {
-        let orientation = dockService.getDockOrientation()
-        let dockBand = dockService.getDockMagnificationSize() + 72
-
-        switch orientation {
-        case "left":
-            return mouseLocation.x <= screen.frame.minX + dockBand
-        case "right":
-            return mouseLocation.x >= screen.frame.maxX - dockBand
-        default:
-            return mouseLocation.y <= screen.frame.minY + dockBand
-        }
+        let geometry = dockService.geometry
+        return geometry.distance(of: mouseLocation, fromEdgeOf: screen.frame) <= geometry.bandDepth + 72
     }
     
     func hideThumbnail(removePanel: Bool = false) {
@@ -2098,40 +2085,19 @@ class WindowThumbnailView {
     }
     
     private func positionAndShowWindow(_ panel: NSPanel) {
-        // Align horizontally to menu/icon anchor, not raw mouse position.
-        let anchorX: CGFloat
-        let anchorPoint: CGPoint
-        if let chooserWindow = windowChooser?.window, chooserWindow.isVisible {
-            anchorX = chooserWindow.frame.midX
-            anchorPoint = CGPoint(x: chooserWindow.frame.midX, y: chooserWindow.frame.minY)
-        } else {
-            anchorX = dockIconCenter.x
-            anchorPoint = dockIconCenter
-        }
-
+        // Align to the chooser, not the raw mouse position.
+        let geometry = dockService.geometry
+        let visibleChooserFrame = windowChooser?.window?.isVisible == true ? windowChooser?.targetFrame : nil
+        let anchorPoint = visibleChooserFrame.map { NSPoint(x: $0.midX, y: $0.midY) } ?? dockAnchor
         let targetScreen = dockService.getScreenContainingPoint(anchorPoint) ?? NSScreen.main ?? NSScreen.screens.first!
-        
-        // Get the actual panel size
-        let panelSize = panel.frame.size
-        
-        let xCenter = anchorX - (panelSize.width / 2)
-        let yPosition = targetScreen.visibleFrame.minY + 100 // 100px above the Dock
-        
-        // Set position
-        var frame = NSRect(
-            x: xCenter,
-            y: yPosition,
-            width: panelSize.width,
-            height: panelSize.height
+        let chooserFrame = visibleChooserFrame ?? geometry.chooserFrame(
+            size: NSSize(width: Constants.UI.windowWidth, height: Constants.UI.windowHeight(for: options.count)),
+            anchor: dockAnchor,
+            within: targetScreen.visibleFrame
         )
-        
-        // Ensure the panel stays within the target screen bounds
-        if frame.minX < targetScreen.visibleFrame.minX {
-            frame.origin.x = targetScreen.visibleFrame.minX + 20
-        } else if frame.maxX > targetScreen.visibleFrame.maxX {
-            frame.origin.x = targetScreen.visibleFrame.maxX - frame.width - 20
-        }
-        
+        let frame = geometry.previewFrame(size: panel.frame.size, chooser: chooserFrame,
+                                          screen: targetScreen.frame, visible: targetScreen.visibleFrame)
+
         Self.displayGeneration &+= 1
 
         if !panel.isVisible {

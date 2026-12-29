@@ -59,6 +59,13 @@ enum AppPermissionRequester {
         presentWizard(titles: startupTitles)
     }
 
+    /// True while the app waits for permissions, also after the assistant was closed.
+    static var isSetupPending: Bool { startupCompletion != nil }
+
+    static func resumeSetup() {
+        presentWizard(titles: startupTitles)
+    }
+
     static func wizardDidFinish() {
         let completion = startupCompletion
         startupCompletion = nil
@@ -75,13 +82,60 @@ enum AppPermissionRequester {
         let base = "x-apple.systempreferences:com.apple.preference.security?"
         switch title {
         case "Bedienungshilfen":
-            return PermissionStep(title: title, settingsURLString: base + "Privacy_Accessibility",
-                                  isGranted: { AXIsProcessTrusted() }, needsRestartToTakeEffect: false)
+            return PermissionStep(title: title, purpose: "Fenster anderer Apps anzeigen und steuern",
+                                  settingsURLString: base + "Privacy_Accessibility",
+                                  isGranted: { AXIsProcessTrusted() },
+                                  resetEntry: { try await resetEntry(service: "Accessibility") })
         case "Bildschirmaufnahme":
-            return PermissionStep(title: title, settingsURLString: base + "Privacy_ScreenCapture",
-                                  isGranted: { CGPreflightScreenCaptureAccess() }, needsRestartToTakeEffect: true)
+            return PermissionStep(title: title, purpose: "Fenstervorschauen und App-Namen anzeigen",
+                                  settingsURLString: base + "Privacy_ScreenCapture",
+                                  isGranted: { CGPreflightScreenCaptureAccess() },
+                                  isGrantedAfterRestart: isScreenRecordingGrantedInNewProcess,
+                                  resetEntry: { try await resetEntry(service: "ScreenCapture") })
         default:
             preconditionFailure("Unknown permission: \(title)")
+        }
+    }
+
+    // MARK: - Helper processes
+
+    /// Launch argument that makes the app report the screen recording grant and exit.
+    static let screenRecordingCheckArgument = "--check-screen-recording"
+
+    /// A running process may keep its first answer; a child process asks macOS anew
+    /// and is judged by this app's own grant.
+    private static func isScreenRecordingGrantedInNewProcess() async -> Bool {
+        guard let executable = Bundle.main.executableURL else { return false }
+        do {
+            return try await run(executable, arguments: [screenRecordingCheckArgument]) == 0
+        } catch {
+            Logger.error("Screen recording check failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    private struct ResetError: LocalizedError {
+        let status: Int32
+        var errorDescription: String? { "tccutil exited with status \(status)" }
+    }
+
+    private static func resetEntry(service: String) async throws {
+        let status = try await run(URL(fileURLWithPath: "/usr/bin/tccutil"),
+                                   arguments: ["reset", service, Bundle.main.bundleIdentifier ?? ""])
+        guard status == 0 else { throw ResetError(status: status) }
+    }
+
+    private static func run(_ executable: URL, arguments: [String]) async throws -> Int32 {
+        try await withCheckedThrowingContinuation { continuation in
+            let process = Process()
+            process.executableURL = executable
+            process.arguments = arguments
+            process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+            do {
+                try process.run()
+            } catch {
+                continuation.resume(throwing: error)
+            }
         }
     }
 }

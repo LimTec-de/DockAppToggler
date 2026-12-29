@@ -70,8 +70,8 @@ var controller = makeController()
     if !condition { finish("\(what) — collapsed: \(controller.isCollapsed), message: \(controller.errorMessage ?? "none")") }
 }
 
-@MainActor func set(collapsed: Bool, editing: Bool = false, alwaysHidden: Bool = true) {
-    controller.set(collapsed: collapsed, editing: editing, alwaysHidden: alwaysHidden)
+@MainActor func set(collapsed: Bool, editing: Bool = false, alwaysHidden: Bool = true, showOverflow: Bool = false) {
+    controller.set(collapsed: collapsed, editing: editing, alwaysHidden: alwaysHidden, showOverflow: showOverflow)
 }
 
 let visible = fixture("visible"), hidden = fixture("hidden"), permanentApp = fixture("permanent")
@@ -87,20 +87,17 @@ let new = fixture("new"), outside = fixture("outside"), late = fixture("late")
     }
 }
 
-/// The copy of this controller outside /Applications: macOS hides its own divider
-/// together with the hidden icons, which must end the restriction.
+/// The copy of this controller outside /Applications: macOS would hide its own
+/// divider together with the hidden icons, so it must never restrict the bar.
 @MainActor func runOutsideApplications() async {
     print("REQUEST launch late")
     await expect("fixture left of the divider is on screen") { $0.contains(late) }
     set(collapsed: true, alwaysHidden: false)
-    await expect("restriction that hides our own divider is released") { $0.contains(own) && $0.contains(late) }
-    require(!controller.isCollapsed && controller.errorMessage != nil, "Hidden divider was not reported")
-    set(collapsed: true, alwaysHidden: false)
-    for _ in 0..<12 {
+    for _ in 0..<20 {
         try? await Task.sleep(for: .milliseconds(150))
-        require(await snapshot().renderedBundles.contains(own), "A later request hid the divider again")
+        require(Set([own, late]).isSubset(of: await snapshot().renderedBundles), "The request hid icons")
     }
-    require(!controller.isCollapsed && controller.errorMessage != nil, "Hidden divider was not reported again")
+    require(!controller.isCollapsed && controller.errorMessage != nil, "Suspended hiding was not reported")
     print("PASS: own icons outside /Applications")
     finish(nil)
 }
@@ -208,6 +205,25 @@ let new = fixture("new"), outside = fixture("outside"), late = fixture("late")
     controller = makeController()
     set(collapsed: true)
     await expect("a new instance restores the stored arrangement", within: .seconds(3)) { !$0.contains(new) && collapsed($0) }
+    controller.stop()
+
+    // The notebook presentation, also on external displays: the tiny safe width forces it.
+    controller = NativeTrayController(ownBundle: own, boundaryIdentifier: "test-boundary", alwaysHiddenIdentifier: "test-permanent",
+                                      defaults: defaults, overflowArea: { NSScreen.screens.first.map { ($0, 1) } }, changed: {})
+    set(collapsed: true)
+    try? await Task.sleep(for: .seconds(2))
+    require(controller.errorMessage == nil && !controller.isOverflowVisible, "Overflow strip opened without a click")
+    set(collapsed: false, showOverflow: true)
+    try? await Task.sleep(for: .seconds(2))
+    require(controller.isOverflowVisible, "Clicking the arrow did not open the overflow strip")
+    set(collapsed: true)
+    require(!controller.isOverflowVisible, "A second click did not close the overflow strip at once")
+    try? await Task.sleep(for: .seconds(2))
+    require(!controller.isOverflowVisible, "A stale request reopened the overflow strip")
+    set(collapsed: false, editing: true)
+    try? await Task.sleep(for: .seconds(2))
+    require(!controller.isOverflowVisible, "Editing opened the overflow strip without a click")
+    print("ok: overflow strip follows the arrow only")
     controller.stop()
     print("PASS: sections, toggles, launches, editing, unplaceable apps, persistence")
     finish(nil)

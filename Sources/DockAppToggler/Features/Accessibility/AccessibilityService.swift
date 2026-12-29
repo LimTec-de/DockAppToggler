@@ -12,9 +12,19 @@ class AccessibilityService {
     private static let trustedCheckOptionPrompt = "AXTrustedCheckOptionPrompt"
     
     // Modify the window state struct to include order
-    private var windowStates: [pid_t: [(window: AXUIElement, wasVisible: Bool, order: Int, stackOrder: Int)]] = [:]
+    var windowStates: [pid_t: [(window: AXUIElement, wasVisible: Bool, order: Int, stackOrder: Int)]] = [:]
     
-    private init() {}
+    private init() {
+        // Workspace notifications are only posted to NSWorkspace's own center.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated {
+                _ = self?.windowStates.removeValue(forKey: app.processIdentifier)
+            }
+        }
+    }
     
     func requestAccessibilityPermissions() -> Bool {
         AppPermissionMonitor.shared.start()
@@ -659,14 +669,6 @@ class AccessibilityService {
         }
     }
     
-    // Fix the clearWindowStates method
-    nonisolated func clearWindowStates(for app: NSRunningApplication) {
-        // Use @unchecked Sendable to bypass the Sendable check
-        Task<Void, Never> { @MainActor [self] in 
-            self.windowStates.removeValue(forKey: app.processIdentifier)
-        }
-    }
-    
     // Add a new method to get window stacking order
     private func determineWindowStackOrder(for app: NSRunningApplication) -> [CGWindowID: Int] {
         var stackOrder: [CGWindowID: Int] = [:]
@@ -989,4 +991,3 @@ class AccessibilityService {
         }*/
     }
 }
-

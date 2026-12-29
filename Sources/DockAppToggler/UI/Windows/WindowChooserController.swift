@@ -12,7 +12,7 @@ class WindowChooserController: NSWindowController {
     
     // Keep other properties private
     private var app: NSRunningApplication
-    private let iconCenter: CGPoint
+    private let dockAnchor: CGPoint
     private var visualEffectView: NSVisualEffectView?
     private var trackingArea: NSTrackingArea?
     private var isClosing: Bool = false
@@ -33,6 +33,13 @@ class WindowChooserController: NSWindowController {
     private var menuTitle: String
     
     private var selectedWindow: WindowInfo?
+
+    /// Set while the window is on its way to a new frame.
+    private var glide: FrameGlide?
+    private var glideTimer: Timer?
+
+    /// Where the chooser is, or is about to arrive.
+    var targetFrame: NSRect? { glide?.target ?? window?.frame }
     
     // Regular init for dock menu
     init(at point: CGPoint, 
@@ -42,7 +49,7 @@ class WindowChooserController: NSWindowController {
          callback: @escaping (AXUIElement, Bool) -> Void) {
         
         self.app = app
-        self.iconCenter = point
+        self.dockAnchor = point
         self.callback = callback
         self.menuTitle = app.localizedName ?? "Unknown"
         self.isHistoryMenu = isHistory
@@ -56,7 +63,7 @@ class WindowChooserController: NSWindowController {
             x: 0,
             y: 0,
             width: Constants.UI.windowWidth,
-            height: Constants.UI.windowHeight(for: filteredWindows.count)
+            height: Constants.UI.windowHeight(for: filteredWindows.count) + arrowHeight
         )
         
         // Create window with proper type specifications
@@ -97,16 +104,14 @@ class WindowChooserController: NSWindowController {
             windows: filteredWindows,  // Use filtered windows
             appName: app.localizedName ?? "Unknown",
             app: app,
-            iconCenter: point,
+            dockAnchor: point,
             isHistory: isHistory,
-            presorted: true,
             callback: callback
         )
         
         // Add chooser view to the visual effect view instead of window's content view
         if let visualEffect = self.visualEffectView {
-            visualEffect.addSubview(chooserView)
-            chooserView.frame = visualEffect.bounds
+            embed(chooserView, in: visualEffect)
         }
         
         self.chooserView = chooserView
@@ -132,15 +137,7 @@ class WindowChooserController: NSWindowController {
             
             window.setFrameOrigin(NSPoint(x: adjustedX, y: adjustedY))
         } else {
-            // Position for regular dock menu
-            let adjustedX = point.x - contentRect.width/2
-
-            let dockHeight = DockService.shared.getDockMagnificationSize()
-
-            let adjustedY = pointScreen.frame.minY + dockHeight + Constants.UI.arrowOffset - 4
-
-            
-            window.setFrameOrigin(NSPoint(x: adjustedX, y: adjustedY))
+            window.setFrame(dockFrame(size: contentRect.size, anchor: point), display: false)
         }
     }
     
@@ -152,7 +149,7 @@ class WindowChooserController: NSWindowController {
         guard let window = window else { return }
         window.backgroundColor = .clear
         window.isOpaque = false
-        window.hasShadow = false
+        window.hasShadow = true
         
         // Set appropriate window level based on whether displays have separate spaces
         window.level = NSScreen.displaysHaveSeparateSpaces 
@@ -172,31 +169,28 @@ class WindowChooserController: NSWindowController {
         // continuously while the chooser is visible.
         window.acceptsMouseMovedEvents = true
         
-        // Create container view for shadow
         let containerView = NSView(frame: window.contentView!.bounds)
-        containerView.wantsLayer = true
-        containerView.layer?.masksToBounds = false
-        containerView.layer?.shadowColor = NSColor.black.cgColor
-        containerView.layer?.shadowOpacity = 0.34
-        containerView.layer?.shadowRadius = 24.0
-        containerView.layer?.shadowOffset = .zero
-        
-        // Create and configure the visual effect view with bubble arrow
         let visualEffect = BubbleVisualEffectView(frame: containerView.bounds)
-        visualEffect.material = .menu
-        visualEffect.state = .active
-        visualEffect.blendingMode = .withinWindow
-        visualEffect.wantsLayer = true
-        visualEffect.layer?.masksToBounds = true
-        visualEffect.showsArrow = !isHistoryMenu
+        visualEffect.showsArrow = arrowHeight > 0
+        visualEffect.autoresizingMask = [.width, .height]
         
         window.contentView = containerView
         containerView.addSubview(visualEffect)
-        visualEffect.frame = containerView.bounds
         
         self.visualEffectView = visualEffect
     }
     
+    /// The arrow points down, which only fits a Dock at the bottom.
+    private var arrowHeight: CGFloat {
+        !isHistoryMenu && dockService.geometry.edge == .bottom ? Constants.UI.arrowHeight : 0
+    }
+
+    private func embed(_ chooserView: WindowChooserView, in container: NSView) {
+        chooserView.frame = container.bounds
+        chooserView.autoresizingMask = [.width, .height]
+        container.addSubview(chooserView)
+    }
+
     private func setupTrackingArea() {
         guard let window = window, let contentView = window.contentView else { return }
         
@@ -274,6 +268,7 @@ class WindowChooserController: NSWindowController {
 
         window?.close()
         window = nil
+        stopGlide()
         
         // Clear other properties
         trackingArea = nil
@@ -306,37 +301,64 @@ class WindowChooserController: NSWindowController {
         }
     }
     
-    /// Resizes the chooser window and everything inside it to `height`.
-    /// The chooser view follows its host: its rows are anchored to the top
-    /// edge, so a view that kept its old height inside a resized window
-    /// showed an empty band above the title (or lost its title).
-    func updateWindowSize(to height: CGFloat) {
-        guard let window = window else { return }
+    private func dockFrame(size: NSSize, anchor: NSPoint) -> NSRect {
+        let screen = dockService.getScreenContainingPoint(anchor) ?? NSScreen.main ?? NSScreen.screens.first!
+        return dockService.geometry.chooserFrame(size: size, anchor: anchor, within: screen.visibleFrame)
+    }
+
+    func updateWindowSize(to contentHeight: CGFloat) {
+        let height = contentHeight + arrowHeight
+        guard let current = targetFrame, abs(current.height - height) > 1 else { return }
         
-        // Calculate new frame
-        let newFrame = NSRect(
-            x: window.frame.origin.x,
-            y: window.frame.origin.y,
+        glide(to: NSRect(
+            x: current.origin.x,
+            // Grow upward from a Dock at the bottom, otherwise stay centered on the icon.
+            y: !isHistoryMenu && dockService.geometry.edge != .bottom
+                ? current.midY - height / 2
+                : current.origin.y,
             width: Constants.UI.windowWidth,
             height: height
-        )
-        
-        // Update window frame
-        if window.frame != newFrame {
-            window.setFrame(newFrame, display: true)
+        ))
+    }
+
+    /// Lets a visible chooser flow to its new place, so moving along the Dock does not make it jump.
+    private func glide(to frame: NSRect) {
+        guard let window, frame != targetFrame else { return }
+        guard window.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            window.setFrame(frame, display: true)
+            return
         }
-        
-        // Update container view and its subviews
-        if let containerView = window.contentView {
-            containerView.frame = NSRect(origin: .zero, size: newFrame.size)
-            containerView.subviews.forEach { view in
-                view.frame = containerView.bounds
+        guard glide == nil else {
+            glide?.redirect(to: frame)
+            return
+        }
+        glide = FrameGlide(from: window.frame, to: frame)
+        var lastStep = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            MainActor.assumeIsolated {
+                let now = ProcessInfo.processInfo.systemUptime
+                self.advanceGlide(by: now - lastStep)
+                lastStep = now
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        glideTimer = timer
+    }
 
-        if let chooserView, let host = chooserView.superview, chooserView.frame != host.bounds {
-            chooserView.frame = host.bounds
+    private func advanceGlide(by elapsed: TimeInterval) {
+        guard let window, let frame = glide?.advance(by: elapsed) else { return }
+        window.setFrame(frame, display: true)
+        if frame == glide?.target {
+            stopGlide()
+            chooserView?.syncHoverToCurrentMouseLocation()
         }
+    }
+
+    private func stopGlide() {
+        glideTimer?.invalidate()
+        glideTimer = nil
+        glide = nil
     }
 
     func updateWindows(_ windows: [WindowInfo], for app: NSRunningApplication, at point: CGPoint) {
@@ -345,7 +367,6 @@ class WindowChooserController: NSWindowController {
         window?.orderFront(nil)
 
         applyWindows(windows, for: app, at: point)
-
         updatePosition(point)
 
         DispatchQueue.main.async { [weak self] in
@@ -353,8 +374,7 @@ class WindowChooserController: NSWindowController {
         }
     }
 
-    /// Updates rows and size for `windows` without ordering or moving the
-    /// chooser window.
+    /// Updates rows and size without ordering or moving the chooser window.
     func applyWindows(_ windows: [WindowInfo], for app: NSRunningApplication, at point: CGPoint) {
         let appChanged = self.app.processIdentifier != app.processIdentifier
         self.app = app
@@ -370,41 +390,43 @@ class WindowChooserController: NSWindowController {
             chooserView = nil
         }
 
-        // One filtered and sorted list decides both the rows and the height.
-        // Sizing from the unfiltered list made the menu one row too tall for
-        // every window the view hides (smaller than 200x200).
-        let sortedWindows = WindowChooserView.sortWindows(windows, app: app, isHistory: false)
-        let targetHeight = Constants.UI.windowHeight(for: sortedWindows.count)
-
         if let existingView = chooserView {
-            if existingView.showsSameWindows(as: sortedWindows) {
-                updateWindowSize(to: targetHeight)
-            } else {
-                existingView.setSortedWindows(sortedWindows, forceNormalMode: true)
+            let currentWindows = existingView.options
+            let sortedIncomingWindows = WindowChooserView.sortWindows(windows, app: app, isHistory: false)
+            let windowsChanged = currentWindows.count != sortedIncomingWindows.count ||
+                zip(currentWindows, sortedIncomingWindows).contains { current, updated in
+                    current.cgWindowID != updated.cgWindowID ||
+                    current.name != updated.name ||
+                    current.isAppElement != updated.isAppElement
+                }
+
+            if windowsChanged {
+                existingView.updateWindows(windows, forceNormalMode: true)
             }
         } else {
-            updateWindowSize(to: targetHeight)
-
             let newView = WindowChooserView(
-                windows: sortedWindows,
+                windows: windows,
                 appName: app.localizedName ?? "Unknown",
                 app: app,
-                iconCenter: point,
+                dockAnchor: point,
                 isHistory: false,
-                presorted: true,
                 callback: callback
             )
 
             if let containerView = window?.contentView?.subviews.first {
-                containerView.addSubview(newView)
-                newView.frame = containerView.bounds
+                embed(newView, in: containerView)
             }
 
             chooserView = newView
         }
+
+        // The view leaves out windows that are too small to list.
+        if let count = chooserView?.options.count {
+            updateWindowSize(to: Constants.UI.windowHeight(for: count))
+        }
     }
 
-    func updatePosition(_ iconCenter: CGPoint) {
+    func updatePosition(_ dockAnchor: CGPoint) {
         guard let window = window else { return }
         
         // Ensure window stays above previews
@@ -414,38 +436,10 @@ class WindowChooserController: NSWindowController {
         window.canHide = false
         window.orderFront(nil)
         
-        // Calculate new window position
-        let menuWidth = window.frame.width
-        let menuHeight = window.frame.height
-        let screenFrame = window.screen?.visibleFrame ?? .zero
-        
-        // Position menu above dock icon
-        let xPos = max(screenFrame.minX, min(iconCenter.x - menuWidth / 2, screenFrame.maxX - menuWidth))
-        let dockHeight = DockService.shared.getDockMagnificationSize()
-        let yPos = dockHeight + Constants.UI.arrowOffset - 4
-        
-        let newFrame = NSRect(x: xPos, y: yPos, width: menuWidth, height: menuHeight)
-        
-        // Slide the window when it visibly moves to a neighboring dock icon
-        // (a small jitter still snaps so we don't pay an animation cost for
-        // every pixel update).
-        let currentOrigin = window.frame.origin
-        let dx = abs(currentOrigin.x - newFrame.origin.x)
-        let dy = abs(currentOrigin.y - newFrame.origin.y)
-        let isSignificantMove = dx > 4 || dy > 4
-
-        if window.isVisible && isSignificantMove {
-            window.alphaValue = 1.0
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.12
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                context.allowsImplicitAnimation = true
-                window.animator().setFrame(newFrame, display: true)
-            }
-        } else {
-            window.setFrame(newFrame, display: true)
-            window.alphaValue = 1.0
+        if let size = targetFrame?.size {
+            glide(to: dockFrame(size: size, anchor: dockAnchor))
         }
+        window.alphaValue = 1.0
 
         DispatchQueue.main.async { [weak self] in
             self?.chooserView?.syncHoverToCurrentMouseLocation()
@@ -463,84 +457,6 @@ class WindowChooserController: NSWindowController {
                 updateWindowSize(to: newHeight)
             }
         }
-    }
-    
-    private func createWindow(with windows: [WindowInfo]) {
-        // Create new window
-        let newWindow = NSWindow(
-            contentRect: NSRect(
-                x: 0,
-                y: 0,
-                width: Constants.UI.windowWidth,
-                height: Constants.UI.windowHeight(for: windows.count)
-            ),
-            styleMask: [],
-            backing: .buffered,
-            defer: false
-        )
-        
-        // Configure window
-        newWindow.backgroundColor = .clear
-        newWindow.isOpaque = false
-        newWindow.hasShadow = true
-        newWindow.level = NSWindow.Level.popUpMenu + 12  // Higher than thumbnail's level of +9
-        newWindow.appearance = NSApp.effectiveAppearance
-        newWindow.alphaValue = 0
-        
-        // Ensure window stays above others and is visible on all spaces
-        newWindow.collectionBehavior = [.transient, .ignoresCycle, .canJoinAllSpaces]
-        
-        // Create container view for shadow
-        let containerView = NSView(frame: newWindow.contentView!.bounds)
-        containerView.wantsLayer = true
-        containerView.layer?.masksToBounds = false
-        containerView.layer?.shadowColor = NSColor.black.cgColor
-        containerView.layer?.shadowOpacity = 0.15
-        containerView.layer?.shadowRadius = 3.0
-        containerView.layer?.shadowOffset = .zero
-        
-        // Create and configure the visual effect view
-        let visualEffect = BubbleVisualEffectView(frame: containerView.bounds)
-        visualEffect.material = .menu
-        visualEffect.state = .active
-        visualEffect.wantsLayer = true
-        visualEffect.layer?.masksToBounds = true
-        
-        // Create chooser view
-        let newView = WindowChooserView(
-            windows: windows,
-            appName: app.localizedName ?? "Unknown",
-            app: app,
-            iconCenter: iconCenter,
-            isHistory: isHistoryMenu,
-            callback: callback
-        )
-        
-        // Set up view hierarchy
-        newWindow.contentView = containerView
-        containerView.addSubview(visualEffect)
-        visualEffect.addSubview(newView)
-        
-        // Update frames
-        visualEffect.frame = containerView.bounds
-        newView.frame = visualEffect.bounds
-        
-        // Store references
-        self.window = newWindow
-        self.chooserView = newView
-        
-        // Show window
-        newWindow.makeKeyAndOrderFront(nil)
-        
-        // Fade in with animation
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = Constants.UI.animationDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            newWindow.animator().alphaValue = 1
-        }
-        
-        // Setup tracking area after window is shown
-        setupTrackingArea()
     }
     
     func needsWindowUpdate(windows: [WindowInfo]) -> Bool {
@@ -693,7 +609,7 @@ class WindowChooserController: NSWindowController {
         // Position window appropriately - use current mouse location to determine screen
         let mouseLocation = NSEvent.mouseLocation
         let screen = dockService.getScreenContainingPoint(mouseLocation) ?? 
-                     dockService.getScreenContainingPoint(iconCenter) ?? 
+                     dockService.getScreenContainingPoint(dockAnchor) ??
                      NSScreen.main ?? 
                      NSScreen.screens.first!
         

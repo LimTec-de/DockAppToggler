@@ -15,6 +15,8 @@ final class NativeTrayController {
         var collapsed: Bool
         var editing: Bool
         var alwaysHidden: Bool
+        /// Only a click on the arrow opens the strip for icons that do not fit.
+        var showOverflow: Bool
     }
 
     static let storageKey = "TrayIconNativeLayoutV1"
@@ -55,7 +57,6 @@ final class NativeTrayController {
     /// change within one process is the user dragging an icon or the divider.
     private var sightings: [String: (pid: pid_t?, section: TrayMenuSection)] = [:]
     private var placeableProcesses: Set<pid_t> = []
-    private var ownItemsUnplaceable = false
     private var missingOwnItems = 0
     private var unreadableBars = 0
     private var repairs = 0
@@ -65,6 +66,7 @@ final class NativeTrayController {
     private var runningAppsObservation: NSKeyValueObservation?
 
     private(set) var isCollapsed = false
+    var isOverflowVisible: Bool { overflow.isVisible }
     private(set) var errorMessage: String?
 
     init(ownBundle: String, boundaryIdentifier: String, alwaysHiddenIdentifier: String,
@@ -91,18 +93,18 @@ final class NativeTrayController {
 
     // MARK: - Requests
 
-    func set(collapsed: Bool, editing: Bool, alwaysHidden: Bool) {
-        state = State(collapsed: collapsed, editing: editing, alwaysHidden: alwaysHidden)
+    func set(collapsed: Bool, editing: Bool, alwaysHidden: Bool, showOverflow: Bool = false) {
+        guard Self.isAttributable(Bundle.main.bundleURL) else {
+            fail(TrayMenuError.message(ownItemsMessage))
+            return
+        }
+        state = State(collapsed: collapsed, editing: editing, alwaysHidden: alwaysHidden, showOverflow: !collapsed && showOverflow)
         if editing { arrangementEdited = true }
         isCollapsed = collapsed
         errorMessage = nil
         missingOwnItems = 0
         repairs = 0
         closeOverflow()
-        guard !ownItemsUnplaceable else {
-            fail(TrayMenuError.message(ownItemsMessage))
-            return
-        }
         changed()
         schedule(Self.presentationChecks)
     }
@@ -209,12 +211,9 @@ final class NativeTrayController {
               let boundary = marker(boundaryIdentifier, in: bar) else {
             if assertion != nil, snapshot.isReadable, !snapshot.renderedBundles.contains(ownBundle) {
                 // Other icons are rendered, ours are not: the restriction hides
-                // the divider itself, and nobody could ever expand again. Where
-                // the cause is known, do not leave the user waiting for it.
-                let isExpected = !Self.isAttributable(Bundle.main.bundleURL)
+                // the divider itself, and nobody could ever expand again.
                 missingOwnItems += 1
-                if missingOwnItems >= (isExpected ? 1 : 3) {
-                    ownItemsUnplaceable = isExpected
+                if missingOwnItems >= 3 {
                     throw TrayMenuError.message(ownItemsMessage)
                 }
                 deadlines.append(clock.now + Self.settleTime)
@@ -283,7 +282,7 @@ final class NativeTrayController {
     /// The menu bar only attributes status items to a bundle identifier for
     /// apps installed in an Applications folder of the system. Everything else
     /// matches no allow list and is hidden by any restriction.
-    private static func isAttributable(_ url: URL?) -> Bool {
+    nonisolated static func isAttributable(_ url: URL?) -> Bool {
         guard let path = url?.resolvingSymlinksInPath().path else { return false }
         return path.hasPrefix("/Applications/") || path.hasPrefix("/System/")
     }
@@ -323,7 +322,7 @@ final class NativeTrayController {
         if assertion == nil || allowed != appliedBundles {
             try await apply(allowed, request: request)
         }
-        if needsOverflow, let area {
+        if needsOverflow, state.showOverflow, let area {
             if overflowBundles != eligible {
                 try overflow.show(bundles: eligible, on: area.screen) { [weak self] bundle in
                     self?.openMenu(for: bundle)

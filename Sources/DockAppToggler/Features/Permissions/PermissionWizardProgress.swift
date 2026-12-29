@@ -55,10 +55,15 @@ struct PermissionWizardProgress {
         return needsRestart ? .restart : .complete
     }
 
-    /// The user enabled this switch, but this process still cannot observe it.
-    /// This advances setup to one optional relaunch instead of looping on the same pane.
+    /// Granted for this process or, after the pending relaunch, for the next one.
+    func isDone(_ step: PermissionStep) -> Bool {
+        step.isGranted() || confirmedTitles.contains(step.title)
+    }
+
+    /// A new process already sees this grant while the running one still does not.
+    /// This advances setup to one relaunch instead of looping on the same pane.
     mutating func confirmGrant(at index: Int) {
-        guard steps.indices.contains(index), steps[index].needsRestartToTakeEffect,
+        guard steps.indices.contains(index), steps[index].isGrantedAfterRestart != nil,
               !steps[index].isGranted() else { return }
         confirmedTitles.insert(steps[index].title)
         needsRestart = true

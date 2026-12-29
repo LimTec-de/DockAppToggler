@@ -470,7 +470,7 @@ class StatusBarController: NSObject, NSMenuDelegate {
     private func toggleTrayIconsFromBoundary() {
         guard isTrayLimitEnabled else { return }
         if isTrayLimitCollapsed {
-            expandTrayIcons()
+            expandTrayIcons(showOverflow: true)
         } else {
             collapseTrayIcons()
         }
@@ -576,6 +576,7 @@ class StatusBarController: NSObject, NSMenuDelegate {
 
     private func updateTrayIconLimiter() {
         if let nativeTrayController {
+            isEditingAlwaysHiddenTraySection = false
             trayLimitSeparatorItem?.length = 0
             trayLimitSeparatorItem?.isVisible = false
             trayBoundarySeparatorItem?.length = isTrayLimitEnabled ? Self.boundaryStatusItemLength : 0
@@ -667,10 +668,11 @@ class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func expandTrayIcons() {
+    private func expandTrayIcons(showOverflow: Bool = false) {
         if let nativeTrayController {
             if isTrayLimitEnabled {
-                nativeTrayController.set(collapsed: false, editing: isEditingAlwaysHiddenTraySection, alwaysHidden: isAlwaysHiddenTraySectionEnabled)
+                nativeTrayController.set(collapsed: false, editing: isEditingAlwaysHiddenTraySection,
+                                         alwaysHidden: isAlwaysHiddenTraySectionEnabled, showOverflow: showOverflow)
             } else {
                 nativeTrayController.stop()
             }
@@ -750,6 +752,10 @@ class StatusBarController: NSObject, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         menu.appearance = NSAppearance(named: .aqua)
+        if AppPermissionRequester.isSetupPending {
+            menu.addItem(makeMenuItem(title: "Berechtigungen einrichten…", action: #selector(resumePermissionSetup)))
+            menu.addItem(.separator())
+        }
         if nativeTrayController?.errorMessage != nil {
             menu.addItem(makeMenuItem(title: "Problem mit Menüleisten-Icons…", action: #selector(showTrayIconError)))
             menu.addItem(.separator())
@@ -824,6 +830,10 @@ class StatusBarController: NSObject, NSMenuDelegate {
             object: nil,
             userInfo: ["isOpen": false]
         )
+    }
+
+    @objc private func resumePermissionSetup() {
+        AppPermissionRequester.resumeSetup()
     }
 
     @objc private func enableTrayLimitFromStatusMenu() {

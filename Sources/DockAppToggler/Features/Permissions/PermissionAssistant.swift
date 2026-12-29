@@ -4,20 +4,29 @@ import AppKit
 @MainActor
 struct PermissionStep {
     let title: String
+    /// What the app needs this permission for, in a few words.
+    let purpose: String
     let settingsURLString: String
     let isGranted: () -> Bool
-    /// Newly granted access may require a relaunch after the remaining steps.
-    let needsRestartToTakeEffect: Bool
+    /// For grants macOS only applies to new processes: asks a new one. Nil if the
+    /// running app sees the grant itself.
+    let isGrantedAfterRestart: (() async -> Bool)?
+    /// Removes a list entry that belongs to a differently signed copy of the app. macOS
+    /// shows it as enabled, but it does not apply to this copy.
+    let resetEntry: (() async throws -> Void)?
     /// System consent dialogs (microphone/speech) must finish before the next step.
     let requestAccess: ((@escaping @MainActor @Sendable () -> Void) -> Void)?
 
-    init(title: String, settingsURLString: String, isGranted: @escaping () -> Bool,
-         needsRestartToTakeEffect: Bool,
+    init(title: String, purpose: String = "", settingsURLString: String, isGranted: @escaping () -> Bool,
+         isGrantedAfterRestart: (() async -> Bool)? = nil,
+         resetEntry: (() async throws -> Void)? = nil,
          requestAccess: ((@escaping @MainActor @Sendable () -> Void) -> Void)? = nil) {
         self.title = title
+        self.purpose = purpose
         self.settingsURLString = settingsURLString
         self.isGranted = isGranted
-        self.needsRestartToTakeEffect = needsRestartToTakeEffect
+        self.isGrantedAfterRestart = isGrantedAfterRestart
+        self.resetEntry = resetEntry
         self.requestAccess = requestAccess
     }
 }
@@ -28,7 +37,8 @@ struct PermissionStep {
 final class PermissionAssistantWindowController: NSWindowController, NSWindowDelegate {
     private static var current: PermissionAssistantWindowController?
 
-    static func present(steps: [PermissionStep], onGranted: @escaping () -> Void = {}) {
+    static func present(steps: [PermissionStep], onGranted: @escaping () -> Void = {},
+                        onRestart: @escaping () -> Void = { NSApplication.restart() }) {
         if let existing = current {
             existing.completions.append(onGranted)
             existing.contentVC.update(steps: steps)
@@ -43,7 +53,7 @@ final class PermissionAssistantWindowController: NSWindowController, NSWindowDel
             return
         }
 
-        let controller = PermissionAssistantWindowController(steps: steps, onGranted: onGranted)
+        let controller = PermissionAssistantWindowController(steps: steps, onGranted: onGranted, onRestart: onRestart)
         current = controller
         controller.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -53,7 +63,7 @@ final class PermissionAssistantWindowController: NSWindowController, NSWindowDel
     private let contentVC: PermissionAssistantViewController
     private var completions: [() -> Void]
 
-    private init(steps: [PermissionStep], onGranted: @escaping () -> Void) {
+    private init(steps: [PermissionStep], onGranted: @escaping () -> Void, onRestart: @escaping () -> Void) {
         completions = [onGranted]
         contentVC = PermissionAssistantViewController(steps: steps)
         let window = NSWindow(contentViewController: contentVC)
@@ -77,9 +87,7 @@ final class PermissionAssistantWindowController: NSWindowController, NSWindowDel
             self.close()
             callbacks.forEach { $0() }
         }
-        contentVC.onRestartRequested = {
-            Self.relaunchApp()
-        }
+        contentVC.onRestartRequested = onRestart
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -93,10 +101,6 @@ final class PermissionAssistantWindowController: NSWindowController, NSWindowDel
         contentVC.stop()
         super.close()
     }
-
-    static func relaunchApp() {
-        NSApplication.restart()
-    }
 }
 
 @MainActor
@@ -105,6 +109,8 @@ private final class PermissionAssistantViewController: NSViewController {
     private var stage: PermissionWizardProgress.Stage?
     private var automaticallyRequestedStage: PermissionWizardProgress.Stage?
     private var timer: Timer?
+    private var newProcessCheck: Task<Void, Never>?
+    private var restartTask: Task<Void, Never>?
     var onFinished: (() -> Void)?
     var onRestartRequested: (() -> Void)?
 
@@ -113,12 +119,11 @@ private final class PermissionAssistantViewController: NSViewController {
     private let headingLabel = NSTextField(labelWithString: "")
     private let overviewView = PermissionOverviewView()
     private let instructionsLabel = NSTextField(wrappingLabelWithString: "")
-    private let statusLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(wrappingLabelWithString: "")
     private let dragGuideView = PermissionDragGuideView()
     private lazy var openButton = NSButton(title: "Einstellungen erneut öffnen", target: self, action: #selector(reopenSettings))
-    private lazy var continueButton = NSButton(title: "Ich habe es aktiviert", target: self, action: #selector(confirmGrant))
-    private lazy var restartButton = NSButton(title: "\(appDisplayName) neu starten", target: self, action: #selector(restartApp))
-    private lazy var laterButton = NSButton(title: "Später", target: self, action: #selector(closeForLater))
+    private lazy var resetButton = NSButton(title: "Schon eingeschaltet, aber hier noch offen?", target: self, action: #selector(resetEntry))
+    private lazy var restartButton = NSButton(title: "Jetzt neu starten", target: self, action: #selector(restartApp))
 
     init(steps: [PermissionStep]) {
         progress = PermissionWizardProgress(steps: steps)
@@ -148,14 +153,16 @@ private final class PermissionAssistantViewController: NSViewController {
         instructionsLabel.preferredMaxLayoutWidth = 492
 
         statusLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
-        statusLabel.textColor = .tertiaryLabelColor
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .center
+        statusLabel.preferredMaxLayoutWidth = 492
 
         openButton.bezelStyle = .rounded
-        continueButton.bezelStyle = .rounded
         restartButton.bezelStyle = .rounded
-        laterButton.bezelStyle = .rounded
+        resetButton.isBordered = false
+        resetButton.contentTintColor = .linkColor
 
-        let buttonRow = NSStackView(views: [openButton, continueButton, restartButton, laterButton])
+        let buttonRow = NSStackView(views: [openButton, resetButton, restartButton])
         buttonRow.orientation = .vertical
         buttonRow.spacing = 8
 
@@ -180,6 +187,8 @@ private final class PermissionAssistantViewController: NSViewController {
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        // A reopened window starts over with the current step.
+        stage = nil
         automaticallyRequestedStage = nil
         startPolling()
         refresh()
@@ -193,6 +202,10 @@ private final class PermissionAssistantViewController: NSViewController {
     func stop() {
         timer?.invalidate()
         timer = nil
+        newProcessCheck?.cancel()
+        newProcessCheck = nil
+        restartTask?.cancel()
+        restartTask = nil
     }
 
     private func startPolling() {
@@ -212,7 +225,7 @@ private final class PermissionAssistantViewController: NSViewController {
         } else {
             currentIndex = nil
         }
-        overviewView.update(steps: progress.steps, currentIndex: currentIndex)
+        overviewView.update(progress: progress, currentIndex: currentIndex)
         let stageChanged = nextStage != stage
         if stageChanged {
             stage = nextStage
@@ -222,28 +235,9 @@ private final class PermissionAssistantViewController: NSViewController {
         case .permission(let index):
             if stageChanged {
                 if timer == nil { startPolling() }
-                let step = progress.steps[index]
-                let missingTitles = progress.steps.filter { !$0.isGranted() }.map(\.title)
-                progressLabel.stringValue = missingTitles.isEmpty
-                    ? "Alles erledigt"
-                    : "Noch offen: \(missingTitles.joined(separator: ", "))"
-                headingLabel.stringValue = "Berechtigungen einrichten"
-                dragGuideView.permissionTitle = step.title
-                dragGuideView.allowsDragging = step.requestAccess == nil
-                openButton.title = step.requestAccess == nil ? "Zu \(step.title) öffnen" : "Freigabe erneut prüfen"
-                instructionsLabel.stringValue = step.requestAccess != nil
-                    ? "Erlaube \(step.title) im macOS-Dialog. Wurde die Freigabe bereits abgelehnt, öffnet der Assistent die passende Systemeinstellung automatisch. Danach geht es automatisch weiter."
-                    : "Aktiviere \(appDisplayName) in der automatisch geöffneten Liste \(step.title). Fehlt die App dort, ziehe das App-Symbol aus der Grafik direkt in die Liste."
-                if step.needsRestartToTakeEffect {
-                    instructionsLabel.stringValue += "\n\nWenn macOS nach einem Neustart fragt, wähle erstmal „Später“. Am Ende bietet \(appDisplayName) genau einen App-Neustart an."
-                }
-                statusLabel.stringValue = "Prüfe im Hintergrund …"
-                dragGuideView.isHidden = step.requestAccess != nil
-                openButton.isHidden = false
-                continueButton.isHidden = !step.needsRestartToTakeEffect
-                restartButton.isHidden = true
-                laterButton.isHidden = true
+                showPermission(progress.steps[index], at: index)
             }
+            checkInNewProcess(at: index)
             if automaticallyRequestedStage != nextStage {
                 automaticallyRequestedStage = nextStage
                 requestCurrentPermission()
@@ -251,6 +245,12 @@ private final class PermissionAssistantViewController: NSViewController {
         case .restart:
             guard stageChanged else { return }
             showFinished(needsRestart: true)
+            restartTask = Task { [weak self] in
+                // Leave time to read why the app disappears for a moment.
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+                self?.onRestartRequested?()
+            }
         case .complete:
             guard stageChanged else { return }
             showFinished(needsRestart: false)
@@ -261,19 +261,54 @@ private final class PermissionAssistantViewController: NSViewController {
         }
     }
 
+    private func showPermission(_ step: PermissionStep, at index: Int) {
+        let usesSystemDialog = step.requestAccess != nil
+        progressLabel.stringValue = "Schritt \(index + 1) von \(progress.steps.count)"
+        headingLabel.stringValue = "\(step.title) freigeben"
+        dragGuideView.permissionTitle = step.title
+        dragGuideView.allowsDragging = !usesSystemDialog
+        dragGuideView.isHidden = usesSystemDialog
+        instructionsLabel.stringValue = usesSystemDialog
+            ? "Erlaube \(step.title) im macOS-Dialog. Wurde die Freigabe bereits abgelehnt, öffnet der Assistent die passende Systemeinstellung automatisch."
+            : "Ziehe das App-Symbol in die geöffnete Liste und schalte \(appDisplayName) dort ein. Steht die App schon in der Liste, genügt der Schalter."
+        statusLabel.stringValue = step.isGrantedAfterRestart == nil
+            ? "Sobald die Freigabe da ist, geht es hier automatisch weiter."
+            : "Sobald die Freigabe da ist, startet \(appDisplayName) automatisch neu. Fragt macOS vorher selbst nach einem Neustart, kannst du zustimmen oder „Später“ wählen."
+        openButton.title = usesSystemDialog ? "Freigabe erneut prüfen" : "Liste erneut öffnen"
+        openButton.isHidden = false
+        resetButton.isHidden = step.resetEntry == nil
+        restartButton.isHidden = true
+    }
+
+    /// Runs one check at a time and at most every two seconds while the step is shown.
+    private func checkInNewProcess(at index: Int) {
+        guard newProcessCheck == nil, let isGranted = progress.steps[index].isGrantedAfterRestart else { return }
+        newProcessCheck = Task { [weak self] in
+            let granted = await isGranted()
+            guard !Task.isCancelled else { return }
+            if granted {
+                self?.progress.confirmGrant(at: index)
+            } else {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
+            }
+            self?.newProcessCheck = nil
+            self?.refresh()
+        }
+    }
+
     private func showFinished(needsRestart: Bool) {
         stop()
         progressLabel.stringValue = ""
-        headingLabel.stringValue = needsRestart ? "Ein Neustart reicht" : "Alle Berechtigungen erteilt ✓"
+        headingLabel.stringValue = "Alle Berechtigungen erteilt ✓"
         instructionsLabel.stringValue = needsRestart
-            ? "macOS übernimmt manche Freigaben erst nach einem App-Neustart. Du kannst jetzt \(appDisplayName) einmal neu starten oder das Fenster schließen und später neu starten."
+            ? "\(appDisplayName) startet jetzt neu, damit macOS die Freigaben übernimmt."
             : "Alle Funktionen sind bereit."
         statusLabel.stringValue = ""
         dragGuideView.isHidden = true
         openButton.isHidden = true
-        continueButton.isHidden = true
+        resetButton.isHidden = true
         restartButton.isHidden = !needsRestart
-        laterButton.isHidden = !needsRestart
     }
 
     @objc private func reopenSettings() {
@@ -296,21 +331,37 @@ private final class PermissionAssistantViewController: NSViewController {
         }
     }
 
-    @objc private func confirmGrant() {
-        guard case .permission(let index) = stage else { return }
-        progress.confirmGrant(at: index)
-        refresh()
+    @objc private func resetEntry() {
+        guard case .permission(let index) = stage, let reset = progress.steps[index].resetEntry else { return }
+        let step = progress.steps[index]
+        resetButton.isEnabled = false
+        Task {
+            defer { resetButton.isEnabled = true }
+            // Never remove an entry that is valid but not noticed yet.
+            var isGranted = step.isGranted()
+            if !isGranted, let isGrantedAfterRestart = step.isGrantedAfterRestart {
+                isGranted = await isGrantedAfterRestart()
+            }
+            guard !isGranted else {
+                progress.confirmGrant(at: index)
+                refresh()
+                return
+            }
+            do {
+                try await reset()
+                statusLabel.stringValue = "Der Eintrag gehörte zu einer anderen Version von \(appDisplayName) und ist entfernt. Ziehe das App-Symbol jetzt neu in die Liste und schalte es ein."
+                openSettings(step.settingsURLString)
+            } catch {
+                Logger.error("Resetting \(step.title) failed: \(error.localizedDescription)")
+                statusLabel.stringValue = "Der alte Eintrag ließ sich nicht entfernen. Wähle \(appDisplayName) in der Liste aus, klicke auf „–“ und ziehe das App-Symbol neu hinein."
+            }
+        }
     }
 
     @objc private func restartApp() {
         guard stage == .restart else { return }
         stop()
         onRestartRequested?()
-    }
-
-    @objc private func closeForLater() {
-        stop()
-        view.window?.close()
     }
 
     private func openSettings(_ urlString: String) {
@@ -338,28 +389,27 @@ private final class PermissionOverviewView: NSStackView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func update(steps: [PermissionStep], currentIndex: Int?) {
+    func update(progress: PermissionWizardProgress, currentIndex: Int?) {
         arrangedSubviews.forEach {
             removeArrangedSubview($0)
             $0.removeFromSuperview()
         }
 
-        for (index, step) in steps.enumerated() {
-            let granted = step.isGranted()
-            let active = index == currentIndex
-            addArrangedSubview(PermissionOverviewRow(title: step.title, granted: granted, active: active))
+        for (index, step) in progress.steps.enumerated() {
+            let row = PermissionOverviewRow(title: step.title, purpose: step.purpose,
+                                            granted: progress.isDone(step), active: index == currentIndex)
+            addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
         }
     }
 }
 
 @MainActor
 private final class PermissionOverviewRow: NSView {
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let statusLabel = NSTextField(labelWithString: "")
-    private let active: Bool
-
-    init(title: String, granted: Bool, active: Bool) {
-        self.active = active
+    init(title: String, purpose: String, granted: Bool, active: Bool) {
+        let titleLabel = NSTextField(labelWithString: title)
+        let purposeLabel = NSTextField(labelWithString: purpose)
+        let statusLabel = NSTextField(labelWithString: granted ? "Erteilt" : active ? "Jetzt einschalten" : "Offen")
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
@@ -374,26 +424,33 @@ private final class PermissionOverviewRow: NSView {
         stateLabel.alignment = .center
         stateLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        titleLabel.stringValue = title
         titleLabel.font = .systemFont(ofSize: NSFont.systemFontSize)
         titleLabel.textColor = .labelColor
 
-        statusLabel.stringValue = granted ? "Erteilt" : active ? "Jetzt aktivieren" : "Offen"
+        purposeLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        purposeLabel.textColor = .secondaryLabelColor
+        purposeLabel.isHidden = purpose.isEmpty
+        let textStack = NSStackView(views: [titleLabel, purposeLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+
         statusLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         statusLabel.textColor = granted ? .systemGreen : active ? .controlAccentColor : .secondaryLabelColor
 
-        let row = NSStackView(views: [stateLabel, titleLabel, statusLabel])
+        let row = NSStackView(views: [stateLabel, textStack, statusLabel])
         row.orientation = .horizontal
         row.alignment = .centerY
+        row.distribution = .fill
         row.spacing = 10
         row.translatesAutoresizingMaskIntoConstraints = false
         row.setHuggingPriority(.required, for: .vertical)
-        titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        textStack.setHuggingPriority(.defaultLow, for: .horizontal)
         statusLabel.setContentHuggingPriority(.required, for: .horizontal)
 
         addSubview(row)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 34),
+            heightAnchor.constraint(equalToConstant: 44),
             stateLabel.widthAnchor.constraint(equalToConstant: 20),
             row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),

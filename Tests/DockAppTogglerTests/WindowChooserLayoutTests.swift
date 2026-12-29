@@ -7,9 +7,8 @@ import Testing
 /// its title and rows must stay attached to the top edge.
 ///
 /// Regression: a reused chooser was sized for the unfiltered window list
-/// while the view only shows windows of at least 200x200, and the view kept
-/// its old height inside the resized window. Both left an empty row above
-/// the title. The windows are never ordered on screen here.
+/// while the view only shows windows of at least 200x200, which left an empty
+/// row. Only the glide test orders a window on screen.
 @Suite(.serialized)
 @MainActor
 struct WindowChooserLayoutTests {
@@ -44,7 +43,8 @@ struct WindowChooserLayoutTests {
     }
 
     private func expectConsistentLayout(_ controller: WindowChooserController, rows: Int, sourceLocation: SourceLocation = #_sourceLocation) throws {
-        let height = Constants.UI.windowHeight(for: rows)
+        let arrowHeight = DockService.shared.geometry.edge == .bottom ? Constants.UI.arrowHeight : 0
+        let height = Constants.UI.windowHeight(for: rows) + arrowHeight
         let view = try #require(controller.chooserView, sourceLocation: sourceLocation)
         let host = try #require(view.superview, sourceLocation: sourceLocation)
         #expect(view.options.count == rows, sourceLocation: sourceLocation)
@@ -53,12 +53,13 @@ struct WindowChooserLayoutTests {
         #expect(view.frame.height == height, sourceLocation: sourceLocation)
 
         let layout = view.layoutSnapshot
-        #expect(layout.title.maxY == height - Constants.UI.titlePadding, sourceLocation: sourceLocation)
+        // The view is flipped: y grows downward from the top edge.
+        let firstRowY = Constants.UI.menuInset + Constants.UI.headerHeight
+        #expect(layout.title.minY >= 0 && layout.title.maxY <= firstRowY, sourceLocation: sourceLocation)
         #expect(layout.rows.count == rows, sourceLocation: sourceLocation)
         for (index, row) in layout.rows.enumerated() {
-            let expectedY = height - Constants.UI.titleHeight - CGFloat(index + 1) * Constants.UI.buttonSpacing - Constants.UI.verticalPadding
-            #expect(row.minY == expectedY, "row \(index)", sourceLocation: sourceLocation)
-            #expect(row.minY >= 0, "row \(index) is cut off at the bottom", sourceLocation: sourceLocation)
+            #expect(row.minY == firstRowY + CGFloat(index) * Constants.UI.rowHeight, "row \(index)", sourceLocation: sourceLocation)
+            #expect(row.maxY <= height - arrowHeight, "row \(index) is cut off at the bottom", sourceLocation: sourceLocation)
         }
     }
 
@@ -115,5 +116,30 @@ struct WindowChooserLayoutTests {
 
         controller.chooserView?.updateWindows([two[0]])
         try expectConsistentLayout(controller, rows: 1)
+    }
+
+    /// The chooser flows to the next icon instead of jumping, also when it is redirected on the way.
+    @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion))
+    func visibleChooserGlidesToTheLatestIcon() async throws {
+        let app = try finder()
+        let one = [window("Alpha", id: 9_000_021, for: app)]
+        let two = one + [window("Beta", id: 9_000_022, for: app)]
+        let controller = WindowChooserController(at: anchor, windows: one, app: app, callback: { _, _ in })
+        defer { controller.close() }
+        let chooser = try #require(controller.window)
+        chooser.ignoresMouseEvents = true
+        chooser.orderFront(nil)
+        let start = chooser.frame
+
+        controller.updateWindows(two, for: app, at: CGPoint(x: anchor.x + 60, y: anchor.y))
+        #expect(chooser.frame.minX < start.minX + 60)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(chooser.frame.minX > start.minX)
+        controller.updateWindows(two, for: app, at: CGPoint(x: anchor.x + 120, y: anchor.y))
+        #expect(controller.targetFrame?.minX == start.minX + 120)
+
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(chooser.frame.minX == start.minX + 120)
+        try expectConsistentLayout(controller, rows: 2)
     }
 }

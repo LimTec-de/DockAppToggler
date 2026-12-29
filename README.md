@@ -46,7 +46,7 @@ Transform your macOS Dock into a powerful window management hub while maintainin
 
 Enable **Tray-Iconbegrenzung** in Settings. Icons left of the arrow hide when collapsed; icons left of the always-hidden marker stay hidden when expanded. Use **Dauerhaft versteckte Icons bearbeiten** to reveal and rearrange all sections. On macOS 27 the always-hidden marker, a vertical line, is only shown while the hidden icons are expanded.
 
-macOS 27 visibility applies to whole apps. If an app has icons in several sections, its most visible section wins. System controls stay visible. When the requested icons exceed the space beside a built-in display's notch, a scrollable strip below the menu bar shows app symbols that trigger their original status-item action.
+macOS 27 visibility applies to whole apps. If an app has icons in several sections, its most visible section wins. System controls stay visible. When the requested icons exceed the space beside a built-in display's notch, click the right-hand arrow to open a compact strip with monochrome app symbols. Click it again to close the strip.
 
 Sections are remembered per app. Dragging an icon across the arrow moves it between visible and hidden; only **Dauerhaft versteckte Icons bearbeiten** moves icons into or out of the always-hidden section. A position alone is not taken as a choice, because macOS re-inserts every icon that was never dragged at the far left whenever its app starts: a restarted app keeps its section, and the icon of a new app starts out hidden, never always hidden.
 

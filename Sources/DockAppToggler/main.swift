@@ -19,6 +19,11 @@ import ServiceManagement
 
 // MARK: - Application Entry Point
 
+// Permission assistant helper: answer and exit before any app setup.
+if CommandLine.arguments.contains(AppPermissionRequester.screenRecordingCheckArgument) {
+    exit(CGPreflightScreenCaptureAccess() ? 0 : 1)
+}
+
 // Add near the start of the application entry point
 Logger.info("Starting Dock App Toggler...")
 
@@ -63,10 +68,14 @@ let appController = (
 // after every permission is verified in the running process.
 var dockWatcher: DockWatcher?
 var statusBarWatcher: StatusBarWatcher?
+var activeAppGlow: ActiveAppGlow?
+var inactiveWindowDimmer: InactiveWindowDimmer?
 DispatchQueue.main.async {
     AppPermissionRequester.checkStartupPermissions {
         dockWatcher = DockWatcher()
         statusBarWatcher = StatusBarWatcher()
+        activeAppGlow = ActiveAppGlow()
+        inactiveWindowDimmer = InactiveWindowDimmer()
         _ = KeyboardShortcutMonitor.shared
         HelpWindowController.showIfNeeded()
     }

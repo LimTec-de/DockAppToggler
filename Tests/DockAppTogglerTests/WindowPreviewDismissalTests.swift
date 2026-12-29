@@ -25,7 +25,7 @@ struct WindowPreviewDismissalTests {
         )
         let preview = WindowThumbnailView(
             targetApp: finder,
-            dockIconCenter: CGPoint(x: 600, y: 40),
+            dockAnchor: CGPoint(x: 600, y: 40),
             options: [windowInfo],
             windowChooser: nil
         )
