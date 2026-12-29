@@ -1377,8 +1377,8 @@ class WindowThumbnailView {
 
             // Check the cheap hover regions before doing an expensive Dock AX hit-test.
             var isOverMenu = false
-            if let chooserWindow = self.windowChooser?.window {
-                isOverMenu = NSPointInRect(mouseLocation, chooserWindow.frame)
+            if let chooserFrame = self.windowChooser?.targetFrame {
+                isOverMenu = NSPointInRect(mouseLocation, chooserFrame)
             }
 
             var isOverThumbnail = false
@@ -2087,10 +2087,10 @@ class WindowThumbnailView {
     private func positionAndShowWindow(_ panel: NSPanel) {
         // Align to the chooser, not the raw mouse position.
         let geometry = dockService.geometry
-        let chooserWindow = windowChooser?.window.flatMap { $0.isVisible ? $0 : nil }
-        let anchorPoint = chooserWindow.map { NSPoint(x: $0.frame.midX, y: $0.frame.midY) } ?? dockAnchor
+        let visibleChooserFrame = windowChooser?.window?.isVisible == true ? windowChooser?.targetFrame : nil
+        let anchorPoint = visibleChooserFrame.map { NSPoint(x: $0.midX, y: $0.midY) } ?? dockAnchor
         let targetScreen = dockService.getScreenContainingPoint(anchorPoint) ?? NSScreen.main ?? NSScreen.screens.first!
-        let chooserFrame = chooserWindow?.frame ?? geometry.chooserFrame(
+        let chooserFrame = visibleChooserFrame ?? geometry.chooserFrame(
             size: NSSize(width: Constants.UI.windowWidth, height: Constants.UI.windowHeight(for: options.count)),
             anchor: dockAnchor,
             within: targetScreen.visibleFrame

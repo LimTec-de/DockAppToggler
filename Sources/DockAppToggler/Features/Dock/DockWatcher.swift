@@ -54,11 +54,11 @@ class DockWatcher: NSObject, NSMenuDelegate {
         set {
             _windowChooser = newValue
             _isChooserVisibleUnsafe = newValue != nil
-            _chooserFrameUnsafe = newValue?.window?.frame ?? .zero
+            _chooserFrameUnsafe = newValue?.targetFrame ?? .zero
             if newValue == nil {
                 dockHold.stop()
             } else {
-                dockHold.start { [weak self] in self?.windowChooser?.window?.frame }
+                dockHold.start { [weak self] in self?.windowChooser?.targetFrame }
             }
         }
     }
@@ -902,9 +902,8 @@ class DockWatcher: NSObject, NSMenuDelegate {
             let sameApp = currentApp?.processIdentifier == app.processIdentifier
             Logger.perf("chooser", "reusing existing chooser sameApp=\(sameApp)")
             existingChooser.updateWindows(windows, for: app, at: point)
-            existingChooser.updatePosition(point)
             existingChooser.window?.makeKeyAndOrderFront(nil)
-            _chooserFrameUnsafe = existingChooser.window?.frame ?? .zero
+            _chooserFrameUnsafe = existingChooser.targetFrame ?? .zero
             currentApp = app
             chooserWatchdog.noteInteraction(at: ProcessInfo.processInfo.systemUptime)
             return
@@ -954,7 +953,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
         )
         
         chooser.window?.makeKeyAndOrderFront(nil)
-        _chooserFrameUnsafe = chooser.window?.frame ?? .zero
+        _chooserFrameUnsafe = chooser.targetFrame ?? .zero
 
         chooserWatchdog.noteInteraction(at: ProcessInfo.processInfo.systemUptime)
         startMenuWatchdog()
@@ -976,14 +975,9 @@ class DockWatcher: NSObject, NSMenuDelegate {
 
         let mouseLocation = NSEvent.mouseLocation
         let chooserFrame: NSRect? = {
-            if let frame = windowChooser?.window?.frame {
-                _chooserFrameUnsafe = frame
-                return frame
-            }
-            if windowChooser != nil, !_chooserFrameUnsafe.isEmpty {
-                return _chooserFrameUnsafe
-            }
-            return nil
+            guard let frame = windowChooser?.targetFrame else { return nil }
+            _chooserFrameUnsafe = frame
+            return frame
         }()
         let isOverChooserArea = chooserFrame.map { frame in
             DockService.shared.geometry.activeArea(ofChooser: frame).contains(mouseLocation)
@@ -1423,7 +1417,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
                             if !updatedWindows.isEmpty {
                                 if let existingChooser = self.windowChooser {
                                     existingChooser.updateWindows(updatedWindows, for: app, at: dockAnchor)
-                                    existingChooser.updatePosition(dockAnchor)
                                     existingChooser.window?.makeKeyAndOrderFront(nil)
                                 } else if self.isMouseOverDock {
                                     // Create new chooser if mouse is still over dock
@@ -1497,7 +1490,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
     }
 
     @MainActor private func isMouseOverOpenChooser() -> Bool {
-        guard let chooserFrame = windowChooser?.window?.frame else {
+        guard let chooserFrame = windowChooser?.targetFrame else {
             return false
         }
 

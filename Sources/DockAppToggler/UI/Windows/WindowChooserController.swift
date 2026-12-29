@@ -33,6 +33,13 @@ class WindowChooserController: NSWindowController {
     private var menuTitle: String
     
     private var selectedWindow: WindowInfo?
+
+    /// Set while the window is on its way to a new frame.
+    private var glide: FrameGlide?
+    private var glideTimer: Timer?
+
+    /// Where the chooser is, or is about to arrive.
+    var targetFrame: NSRect? { glide?.target ?? window?.frame }
     
     // Regular init for dock menu
     init(at point: CGPoint, 
@@ -165,10 +172,10 @@ class WindowChooserController: NSWindowController {
         let containerView = NSView(frame: window.contentView!.bounds)
         let visualEffect = BubbleVisualEffectView(frame: containerView.bounds)
         visualEffect.showsArrow = arrowHeight > 0
+        visualEffect.autoresizingMask = [.width, .height]
         
         window.contentView = containerView
         containerView.addSubview(visualEffect)
-        visualEffect.frame = containerView.bounds
         
         self.visualEffectView = visualEffect
     }
@@ -261,6 +268,7 @@ class WindowChooserController: NSWindowController {
 
         window?.close()
         window = nil
+        stopGlide()
         
         // Clear other properties
         trackingArea = nil
@@ -300,29 +308,57 @@ class WindowChooserController: NSWindowController {
 
     func updateWindowSize(to contentHeight: CGFloat) {
         let height = contentHeight + arrowHeight
-        guard let window, abs(window.frame.height - height) > 1 else { return }
+        guard let current = targetFrame, abs(current.height - height) > 1 else { return }
         
-        // Calculate new frame
-        let newFrame = NSRect(
-            x: window.frame.origin.x,
+        glide(to: NSRect(
+            x: current.origin.x,
             // Grow upward from a Dock at the bottom, otherwise stay centered on the icon.
             y: !isHistoryMenu && dockService.geometry.edge != .bottom
-                ? window.frame.midY - height / 2
-                : window.frame.origin.y,
+                ? current.midY - height / 2
+                : current.origin.y,
             width: Constants.UI.windowWidth,
             height: height
-        )
-        
-        // Update window frame
-        window.setFrame(newFrame, display: true)
-        
-        // Update container view and its subviews
-        if let containerView = window.contentView {
-            containerView.frame = NSRect(origin: .zero, size: newFrame.size)
-            containerView.subviews.forEach { view in
-                view.frame = containerView.bounds
+        ))
+    }
+
+    /// Lets a visible chooser flow to its new place, so moving along the Dock does not make it jump.
+    private func glide(to frame: NSRect) {
+        guard let window, frame != targetFrame else { return }
+        guard window.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            window.setFrame(frame, display: true)
+            return
+        }
+        guard glide == nil else {
+            glide?.redirect(to: frame)
+            return
+        }
+        glide = FrameGlide(from: window.frame, to: frame)
+        var lastStep = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            MainActor.assumeIsolated {
+                let now = ProcessInfo.processInfo.systemUptime
+                self.advanceGlide(by: now - lastStep)
+                lastStep = now
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        glideTimer = timer
+    }
+
+    private func advanceGlide(by elapsed: TimeInterval) {
+        guard let window, let frame = glide?.advance(by: elapsed) else { return }
+        window.setFrame(frame, display: true)
+        if frame == glide?.target {
+            stopGlide()
+            chooserView?.syncHoverToCurrentMouseLocation()
+        }
+    }
+
+    private func stopGlide() {
+        glideTimer?.invalidate()
+        glideTimer = nil
+        glide = nil
     }
 
     func updateWindows(_ windows: [WindowInfo], for app: NSRunningApplication, at point: CGPoint) {
@@ -400,10 +436,9 @@ class WindowChooserController: NSWindowController {
         window.canHide = false
         window.orderFront(nil)
         
-        let newFrame = dockFrame(size: window.frame.size, anchor: dockAnchor)
-
-        // No slide animation: it would trail behind a pointer that moves along the Dock.
-        window.setFrame(newFrame, display: true)
+        if let size = targetFrame?.size {
+            glide(to: dockFrame(size: size, anchor: dockAnchor))
+        }
         window.alphaValue = 1.0
 
         DispatchQueue.main.async { [weak self] in

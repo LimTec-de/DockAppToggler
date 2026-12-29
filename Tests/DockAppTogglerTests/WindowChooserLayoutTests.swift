@@ -8,7 +8,7 @@ import Testing
 ///
 /// Regression: a reused chooser was sized for the unfiltered window list
 /// while the view only shows windows of at least 200x200, which left an empty
-/// row. The windows are never ordered on screen here.
+/// row. Only the glide test orders a window on screen.
 @Suite(.serialized)
 @MainActor
 struct WindowChooserLayoutTests {
@@ -116,5 +116,30 @@ struct WindowChooserLayoutTests {
 
         controller.chooserView?.updateWindows([two[0]])
         try expectConsistentLayout(controller, rows: 1)
+    }
+
+    /// The chooser flows to the next icon instead of jumping, also when it is redirected on the way.
+    @Test(.enabled(if: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion))
+    func visibleChooserGlidesToTheLatestIcon() async throws {
+        let app = try finder()
+        let one = [window("Alpha", id: 9_000_021, for: app)]
+        let two = one + [window("Beta", id: 9_000_022, for: app)]
+        let controller = WindowChooserController(at: anchor, windows: one, app: app, callback: { _, _ in })
+        defer { controller.close() }
+        let chooser = try #require(controller.window)
+        chooser.ignoresMouseEvents = true
+        chooser.orderFront(nil)
+        let start = chooser.frame
+
+        controller.updateWindows(two, for: app, at: CGPoint(x: anchor.x + 60, y: anchor.y))
+        #expect(chooser.frame.minX < start.minX + 60)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(chooser.frame.minX > start.minX)
+        controller.updateWindows(two, for: app, at: CGPoint(x: anchor.x + 120, y: anchor.y))
+        #expect(controller.targetFrame?.minX == start.minX + 120)
+
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(chooser.frame.minX == start.minX + 120)
+        try expectConsistentLayout(controller, rows: 2)
     }
 }
