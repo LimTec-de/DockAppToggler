@@ -310,6 +310,11 @@ class WindowChooserView: NSView {
                width: Constants.UI.windowWidth - Constants.UI.menuInset * 2, height: Constants.UI.rowHeight)
     }
 
+    /// Frames of the title and of the window rows (top to bottom), for layout checks.
+    var layoutSnapshot: (title: NSRect, rows: [NSRect]) {
+        (titleField.frame, buttons.sorted { $0.tag < $1.tag }.map(\.frame))
+    }
+
     /// Slot of the window controls at the start of a row.
     private func controlFrame(at index: Int, slot: Int) -> NSRect {
         let row = rowFrame(at: index)

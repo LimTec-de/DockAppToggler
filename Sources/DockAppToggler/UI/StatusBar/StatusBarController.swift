@@ -220,7 +220,7 @@ class StatusBarController: NSObject, NSMenuDelegate {
         let separator = statusBar.statusItem(withLength: 0)
         separator.autosaveName = Self.alwaysHiddenSeparatorAutosaveName
         separator.behavior = NSStatusItem.Behavior()
-        separator.button?.image = isEditingAlwaysHiddenTraySection ? makeTrayBoundarySeparatorImage(collapsed: isTrayLimitCollapsed) : nil
+        separator.button?.image = makeAlwaysHiddenSeparatorImage()
         separator.button?.setAccessibilityIdentifier(Self.alwaysHiddenSeparatorAutosaveName)
         configureStatusButtonTooltip(separator.button, text: "Dauerhaft versteckte Tray-Icons")
         separator.isVisible = true
@@ -229,6 +229,28 @@ class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func makeTrayBoundarySeparatorImage(collapsed: Bool) -> NSImage {
+        makeTrayMarkerImage { path in
+            if collapsed {
+                path.move(to: NSPoint(x: 5.5, y: 5.5))
+                path.line(to: NSPoint(x: 2.5, y: 9))
+                path.line(to: NSPoint(x: 5.5, y: 12.5))
+            } else {
+                path.move(to: NSPoint(x: 2.5, y: 5.5))
+                path.line(to: NSPoint(x: 5.5, y: 9))
+                path.line(to: NSPoint(x: 2.5, y: 12.5))
+            }
+        }
+    }
+
+    /// A plain vertical line: unlike the arrow it is a fixed border, not a toggle.
+    private func makeAlwaysHiddenSeparatorImage() -> NSImage {
+        makeTrayMarkerImage { path in
+            path.move(to: NSPoint(x: 4, y: 4.5))
+            path.line(to: NSPoint(x: 4, y: 13.5))
+        }
+    }
+
+    private func makeTrayMarkerImage(_ draw: (NSBezierPath) -> Void) -> NSImage {
         let image = NSImage(size: NSSize(width: Self.boundaryIconImageLength, height: 18))
         image.lockFocus()
         NSColor.black.withAlphaComponent(0.7).setStroke()
@@ -237,15 +259,7 @@ class StatusBarController: NSObject, NSMenuDelegate {
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
         path.lineWidth = 1.4
-        if collapsed {
-            path.move(to: NSPoint(x: 5.5, y: 5.5))
-            path.line(to: NSPoint(x: 2.5, y: 9))
-            path.line(to: NSPoint(x: 5.5, y: 12.5))
-        } else {
-            path.move(to: NSPoint(x: 2.5, y: 5.5))
-            path.line(to: NSPoint(x: 5.5, y: 9))
-            path.line(to: NSPoint(x: 2.5, y: 12.5))
-        }
+        draw(path)
         path.stroke()
 
         image.unlockFocus()
@@ -262,12 +276,14 @@ class StatusBarController: NSObject, NSMenuDelegate {
     private func updateTrayBoundarySeparatorAppearance() {
         trayBoundarySeparatorItem?.button?.image = makeTrayBoundarySeparatorImage(collapsed: isTrayLimitCollapsed)
         configureStatusButtonTooltip(trayBoundarySeparatorItem?.button, text: trayBoundarySeparatorToolTip)
-        alwaysHiddenSeparatorItem?.button?.image = isEditingAlwaysHiddenTraySection
-            ? makeTrayBoundarySeparatorImage(collapsed: isTrayLimitCollapsed) : nil
         if nativeTrayController != nil {
-            // Keep the zero-width item registered so AX retains the section's
-            // position; only editing gives it a visible symbol and width.
-            alwaysHiddenSeparatorItem?.length = isEditingAlwaysHiddenTraySection ? alwaysHiddenEditLength : 0
+            // The border only means something next to the icons it separates,
+            // so it appears with the hidden icons. Collapsed it keeps a
+            // zero-length slot, which preserves its place in the bar.
+            let isShown = isTrayLimitEnabled && !isTrayLimitCollapsed
+                && (isAlwaysHiddenTraySectionEnabled || isEditingAlwaysHiddenTraySection)
+            alwaysHiddenSeparatorItem?.length = isShown ? alwaysHiddenEditLength : 0
+            alwaysHiddenSeparatorItem?.button?.image = isShown ? makeAlwaysHiddenSeparatorImage() : nil
         }
         updateInternalTrayTooltipTargetsSoon()
     }
@@ -453,12 +469,8 @@ class StatusBarController: NSObject, NSMenuDelegate {
 
     private func toggleTrayIconsFromBoundary() {
         guard isTrayLimitEnabled else { return }
-        if let nativeTrayController {
-            nativeTrayController.toggleFromBoundary()
-            return
-        }
         if isTrayLimitCollapsed {
-            expandTrayIcons()
+            expandTrayIcons(showOverflow: true)
         } else {
             collapseTrayIcons()
         }
@@ -565,13 +577,15 @@ class StatusBarController: NSObject, NSMenuDelegate {
     private func updateTrayIconLimiter() {
         if let nativeTrayController {
             isEditingAlwaysHiddenTraySection = false
-            nativeTrayController.stop()
             trayLimitSeparatorItem?.length = 0
             trayLimitSeparatorItem?.isVisible = false
             trayBoundarySeparatorItem?.length = isTrayLimitEnabled ? Self.boundaryStatusItemLength : 0
-            alwaysHiddenSeparatorItem?.length = 0
+            // Runs on every wake and display change: replace the restriction in
+            // place instead of releasing it, which would flash every hidden icon.
             if isTrayLimitEnabled {
                 nativeTrayController.set(collapsed: true, editing: false, alwaysHidden: isAlwaysHiddenTraySectionEnabled)
+            } else {
+                nativeTrayController.stop()
             }
             updateTrayBoundarySeparatorAppearance()
             return
@@ -654,10 +668,11 @@ class StatusBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func expandTrayIcons() {
+    private func expandTrayIcons(showOverflow: Bool = false) {
         if let nativeTrayController {
             if isTrayLimitEnabled {
-                nativeTrayController.set(collapsed: false, editing: isEditingAlwaysHiddenTraySection, alwaysHidden: isAlwaysHiddenTraySectionEnabled)
+                nativeTrayController.set(collapsed: false, editing: isEditingAlwaysHiddenTraySection,
+                                         alwaysHidden: isAlwaysHiddenTraySectionEnabled, showOverflow: showOverflow)
             } else {
                 nativeTrayController.stop()
             }
@@ -839,9 +854,7 @@ class StatusBarController: NSObject, NSMenuDelegate {
         UserDefaults.standard.set(false, forKey: "TrayIconAlwaysHiddenSectionEnabled")
         alwaysHiddenSeparatorItem?.length = 0
         if let nativeTrayController {
-            let collapsed = nativeTrayController.isCollapsed
-            nativeTrayController.stop()
-            nativeTrayController.set(collapsed: collapsed, editing: false, alwaysHidden: false)
+            nativeTrayController.set(collapsed: nativeTrayController.isCollapsed, editing: false, alwaysHidden: false)
             return
         }
 

@@ -326,12 +326,22 @@ class WindowChooserController: NSWindowController {
     }
 
     func updateWindows(_ windows: [WindowInfo], for app: NSRunningApplication, at point: CGPoint) {
-        let appChanged = self.app.processIdentifier != app.processIdentifier
-        self.app = app
-
         // Ensure window level and ordering
         window?.level = NSWindow.Level.popUpMenu + 2
         window?.orderFront(nil)
+
+        applyWindows(windows, for: app, at: point)
+        updatePosition(point)
+
+        DispatchQueue.main.async { [weak self] in
+            self?.chooserView?.syncHoverToCurrentMouseLocation()
+        }
+    }
+
+    /// Updates rows and size without ordering or moving the chooser window.
+    func applyWindows(_ windows: [WindowInfo], for app: NSRunningApplication, at point: CGPoint) {
+        let appChanged = self.app.processIdentifier != app.processIdentifier
+        self.app = app
 
         // The chooser view is bound to a single NSRunningApplication via a `let`,
         // so reusing it across apps would leave it filtering/showing the wrong
@@ -377,11 +387,6 @@ class WindowChooserController: NSWindowController {
         // The view leaves out windows that are too small to list.
         if let count = chooserView?.options.count {
             updateWindowSize(to: Constants.UI.windowHeight(for: count))
-        }
-        updatePosition(point)
-
-        DispatchQueue.main.async { [weak self] in
-            self?.chooserView?.syncHoverToCurrentMouseLocation()
         }
     }
 
