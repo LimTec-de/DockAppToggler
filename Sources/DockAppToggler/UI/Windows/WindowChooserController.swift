@@ -168,6 +168,7 @@ class WindowChooserController: NSWindowController {
         // Keep mouse-move delivery enabled so row highlighting can update
         // continuously while the chooser is visible.
         window.acceptsMouseMovedEvents = true
+        window.allowsToolTipsWhenApplicationIsInactive = true
         
         let containerView = NSView(frame: window.contentView!.bounds)
         let visualEffect = BubbleVisualEffectView(frame: containerView.bounds)

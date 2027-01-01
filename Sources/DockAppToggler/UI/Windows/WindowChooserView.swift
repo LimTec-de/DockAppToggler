@@ -19,6 +19,8 @@ class WindowChooserView: NSView {
     private let headerIcon = NSImageView()
     private var titleField: NSTextField!
     private let targetApp: NSRunningApplication
+    /// The app that was last asked to quit. If it is still running without windows, its close button forces it to.
+    private static var appAskedToQuit: NSRunningApplication?
     private var lastMaximizeClickTime: TimeInterval = 0
     private let doubleClickInterval: TimeInterval = 0.3
     internal var topmostWindow: AXUIElement?
@@ -328,6 +330,9 @@ class WindowChooserView: NSView {
         
         rowIcons.forEach { $0.removeFromSuperview() }
         rowIcons.removeAll()
+
+        // An app that shows windows again did not ignore the request, for example after "Cancel" in a save dialog.
+        if wasAskedToQuit, options.contains(where: { !$0.isAppElement }) { Self.appAskedToQuit = nil }
         
         for (index, windowInfo) in options.enumerated() {
             /*Logger.debug("Creating button for window:")
@@ -1197,8 +1202,12 @@ class WindowChooserView: NSView {
         let windowController = self.window?.windowController as? WindowChooserController
         
         if windowInfo.isAppElement {
-            // For app elements (entire application), just terminate and close
-            targetApp.terminate()
+            if (sender as? WindowControlButton)?.kind == .forceQuit {
+                targetApp.forceTerminate()
+            } else {
+                targetApp.terminate()
+                Self.appAskedToQuit = targetApp
+            }
             windowController?.close()
             
         } else {
@@ -1258,10 +1267,17 @@ class WindowChooserView: NSView {
     
     // Move createCloseButton back inside WindowChooserView
     private func createCloseButton(for windowInfo: WindowInfo, at index: Int) -> WindowControlButton {
-        let button = WindowControlButton(kind: .close, frame: controlFrame(at: index, slot: 0),
+        let kind: WindowControlButton.Kind = !windowInfo.isAppElement ? .close
+            : windowInfo.isCGWindowOnly != true && wasAskedToQuit ? .forceQuit : .quit
+        let button = WindowControlButton(kind: kind, frame: controlFrame(at: index, slot: 0),
                                          tag: index, target: self, action: #selector(closeButtonClicked(_:)))
-        if windowInfo.isAppElement { button.setAccessibilityLabel("App beenden") }
+        if windowInfo.isAppElement { button.toolTip = kind.label }
         return button
+    }
+
+    private var wasAskedToQuit: Bool {
+        guard let app = Self.appAskedToQuit, !app.isTerminated else { return false }
+        return app.processIdentifier == targetApp.processIdentifier
     }
 
     private func hasSameWindowOrdering(as windows: [WindowInfo]) -> Bool {

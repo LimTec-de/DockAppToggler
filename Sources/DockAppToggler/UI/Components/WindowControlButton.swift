@@ -3,21 +3,23 @@ import AppKit
 /// Close and minimize as on a macOS window: gray at rest, colored while the pointer is on the row.
 final class WindowControlButton: NSButton {
     enum Kind {
-        case close, minimize, restore
+        case close, minimize, restore, quit, forceQuit
 
         fileprivate var color: NSColor {
             switch self {
-            case .close: NSColor(srgbRed: 1, green: 0.37, blue: 0.34, alpha: 1)
+            case .close, .quit, .forceQuit: NSColor(srgbRed: 1, green: 0.37, blue: 0.34, alpha: 1)
             case .minimize: NSColor(srgbRed: 1, green: 0.74, blue: 0.18, alpha: 1)
             case .restore: NSColor(srgbRed: 0.16, green: 0.78, blue: 0.25, alpha: 1)
             }
         }
 
-        fileprivate var label: String {
+        var label: String {
             switch self {
             case .close: "Fenster schließen"
             case .minimize: "Fenster minimieren"
             case .restore: "Fenster wiederherstellen"
+            case .quit: "App beenden"
+            case .forceQuit: "Beenden erzwingen"
             }
         }
     }
@@ -65,7 +67,7 @@ final class WindowControlButton: NSButton {
             glyph.line(to: NSPoint(x: circle.midX + x2, y: circle.midY + y2))
         }
         switch kind {
-        case .close:
+        case .close, .quit:
             line(-2.3, -2.3, 2.3, 2.3)
             line(-2.3, 2.3, 2.3, -2.3)
         case .minimize:
@@ -73,6 +75,10 @@ final class WindowControlButton: NSButton {
         case .restore:
             line(-3, 0, 3, 0)
             line(0, -3, 0, 3)
+        case .forceQuit:
+            // Buttons are flipped: the dot is at the bottom.
+            line(0, -3.5, 0, 1)
+            line(0, 2.5, 0, 3.7)
         }
         glyph.lineWidth = 1.3
         NSColor.black.withAlphaComponent(0.55).setStroke()
