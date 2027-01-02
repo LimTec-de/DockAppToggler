@@ -88,6 +88,19 @@ class DockService {
         return cachedDockProcess
     }
 
+    /// Whether the Dock shows a menu of its own, such as the context menu of an icon.
+    var isShowingMenu: Bool {
+        guard let dock = findDockProcess() else { return false }
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(dock.processIdentifier),
+                                            kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
+        var role: CFTypeRef?
+        AXUIElementCopyAttributeValue(focused as! AXUIElement, kAXRoleAttribute as CFString, &role)
+        // The focus is on the menu itself or on one of its items.
+        return [kAXMenuRole, kAXMenuItemRole].contains(role as? String)
+    }
+
     /// Takes a point in event coordinates (origin top left).
     func isPointNearDockArea(_ point: CGPoint) -> Bool {
         isNearDock(NSScreen.appKitPoint(fromEvent: point), geometry: geometry)
