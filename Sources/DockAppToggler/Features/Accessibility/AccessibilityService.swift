@@ -67,15 +67,22 @@ class AccessibilityService {
         }
     }
     
-    private static let listedAttributes = [
+    nonisolated private static let listedAttributes = [
         kAXTitleAttribute, Constants.Accessibility.windowIDKey as String, kAXSubroleAttribute, kAXRoleAttribute,
         kAXHiddenAttribute, kAXMinimizedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXMainAttribute
     ]
 
     func listApplicationWindows(for app: NSRunningApplication) -> [WindowInfo] {
+        Self.windows(of: app) ?? [.appEntry(for: app)]
+    }
+
+    /// Nil if the app does not answer, which says nothing about its windows.
+    /// - Parameter timeout: Seconds to wait for each answer; 0 is the system's default of 1.5 s, which a busy app can exceed.
+    nonisolated static func windows(of app: NSRunningApplication, timeout: Float = 0) -> [WindowInfo]? {
         var windows: [WindowInfo] = []
         let pid = app.processIdentifier
         let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, timeout)
         
         // Clean app name by removing special characters
         let cleanAppName = app.localizedName?.replacingOccurrences(of: "\u{200E}", with: "") ?? "Application"
@@ -158,13 +165,18 @@ class AccessibilityService {
         
         // Get windows using Accessibility API
         var windowsRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axApp, Constants.Accessibility.windowsKey, &windowsRef) == .success,
+        let result = AXUIElementCopyAttributeValue(axApp, Constants.Accessibility.windowsKey, &windowsRef)
+        if result == .cannotComplete { return nil }
+        if result == .success,
            let windowArray = windowsRef as? [AXUIElement] {
             
             //Logger.debug("Found \(windowArray.count) AX windows for \(cleanAppName)")
             
             for window in windowArray {
-                let values = window.values(of: Self.listedAttributes)
+                AXUIElementSetMessagingTimeout(window, timeout)
+                let values = window.values(of: listedAttributes)
+                // Later queries for this window come from the main thread, which must not wait that long.
+                AXUIElementSetMessagingTimeout(window, 0)
                 let title = values[kAXTitleAttribute] as? String ?? cleanAppName
                 let windowID = (values[Constants.Accessibility.windowIDKey as String] as? NSNumber)?.uint32Value
                 let subrole = values[kAXSubroleAttribute] as? String
@@ -225,34 +237,12 @@ class AccessibilityService {
         // If we found CGWindows but no AX windows, add just the app itself
         if windows.isEmpty && !cgWindows.isEmpty {
             Logger.debug("CGWindow-only application detected, adding app element")
-            let appWindowInfo = WindowInfo(
-                window: axApp,
-                name: cleanAppName,
-                cgWindowID: nil,
-                isCGWindowOnly: true,
-                isAppElement: true,
-                bundleIdentifier: app.bundleIdentifier,
-                position: nil,
-                size: nil,
-                bounds: nil
-            )
-            windows.append(appWindowInfo)
+            windows.append(.appEntry(for: app, isCGWindowOnly: true))
         }
         
         // If no windows were found at all, add the app itself
         if windows.isEmpty {
-            let appWindowInfo = WindowInfo(
-                window: axApp,
-                name: cleanAppName,
-                cgWindowID: nil,
-                isCGWindowOnly: false,
-                isAppElement: true,
-                bundleIdentifier: app.bundleIdentifier,
-                position: nil,
-                size: nil,
-                bounds: nil
-            )
-            windows.append(appWindowInfo)
+            windows.append(.appEntry(for: app))
         }
         
         // Sort windows and log the final count
