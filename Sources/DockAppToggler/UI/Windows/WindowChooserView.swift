@@ -247,14 +247,7 @@ class WindowChooserView: NSView {
         ))
 
         // Find the topmost window from sorted list
-        if let frontmost = self.options.first(where: { window in
-            var frontValue: AnyObject?
-            if AXUIElementCopyAttributeValue(window.window, "AXMain" as CFString, &frontValue) == .success,
-               let isFront = frontValue as? Bool {
-                return isFront
-            }
-            return false
-        }) {
+        if let frontmost = self.options.first(where: isMain) {
             Logger.debug("Topmost window: \(frontmost.name)")
             self.topmostWindow = frontmost.window
             //self.topmostWindow = self.options[0].window
@@ -461,7 +454,7 @@ class WindowChooserView: NSView {
         button.setButtonType(.momentaryChange)
         button.lineBreakMode = .byTruncatingTail
         button.titleInsets = titleInsets(isHovered: false, isAppElement: windowInfo.isAppElement)
-        minimizedStateByTag[index] = !windowInfo.isAppElement && isMinimized(windowInfo.window)
+        minimizedStateByTag[index] = !windowInfo.isAppElement && (windowInfo.isMinimized ?? isMinimized(windowInfo.window))
         applyStoredTextState(to: button)
         return button
     }
@@ -471,6 +464,13 @@ class WindowChooserView: NSView {
         let showsSideButtons = isHovered && !isAppElement
         // Labels pad their text by 2 points, buttons do not.
         return (Constants.UI.menuTitleX - Constants.UI.menuInset + 2, showsSideButtons ? Constants.UI.sideButtonWidth * 3 + 10 : 10)
+    }
+
+    private func isMain(_ windowInfo: WindowInfo) -> Bool {
+        if windowInfo.isAppElement { return false }
+        if let isMain = windowInfo.isMain { return isMain }
+        var value: AnyObject?
+        return AXUIElementCopyAttributeValue(windowInfo.window, kAXMainAttribute as CFString, &value) == .success && value as? Bool == true
     }
 
     private func isMinimized(_ window: AXUIElement) -> Bool {
@@ -1311,14 +1311,7 @@ class WindowChooserView: NSView {
         self.options = sortedWindows
         
         // Find the topmost window from sorted list
-        if let frontmost = self.options.first(where: { window in
-            var frontValue: AnyObject?
-            if AXUIElementCopyAttributeValue(window.window, "AXMain" as CFString, &frontValue) == .success,
-               let isFront = frontValue as? Bool {
-                return isFront
-            }
-            return false
-        }) {
+        if let frontmost = self.options.first(where: isMain) {
             self.topmostWindow = frontmost.window
         }
         

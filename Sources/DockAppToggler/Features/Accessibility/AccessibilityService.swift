@@ -67,6 +67,11 @@ class AccessibilityService {
         }
     }
     
+    private static let listedAttributes = [
+        kAXTitleAttribute, Constants.Accessibility.windowIDKey as String, kAXSubroleAttribute, kAXRoleAttribute,
+        kAXHiddenAttribute, kAXMinimizedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXMainAttribute
+    ]
+
     func listApplicationWindows(for app: NSRunningApplication) -> [WindowInfo] {
         var windows: [WindowInfo] = []
         let pid = app.processIdentifier
@@ -159,21 +164,11 @@ class AccessibilityService {
             //Logger.debug("Found \(windowArray.count) AX windows for \(cleanAppName)")
             
             for window in windowArray {
-                var titleValue: AnyObject?
-                var windowIDValue: AnyObject?
-                var subroleValue: AnyObject?
-                var roleValue: AnyObject?
-                
-                // Get all window attributes
-                AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleValue)
-                AXUIElementCopyAttributeValue(window, Constants.Accessibility.windowIDKey, &windowIDValue)
-                AXUIElementCopyAttributeValue(window, kAXSubroleAttribute as CFString, &subroleValue)
-                AXUIElementCopyAttributeValue(window, kAXRoleAttribute as CFString, &roleValue)
-                
-                let title = (titleValue as? String) ?? cleanAppName
-                let windowID = (windowIDValue as? NSNumber)?.uint32Value
-                let subrole = subroleValue as? String
-                let role = roleValue as? String
+                let values = window.values(of: Self.listedAttributes)
+                let title = values[kAXTitleAttribute] as? String ?? cleanAppName
+                let windowID = (values[Constants.Accessibility.windowIDKey as String] as? NSNumber)?.uint32Value
+                let subrole = values[kAXSubroleAttribute] as? String
+                let role = values[kAXRoleAttribute] as? String
                 
                 // Skip only definitely invalid windows
                 if role == "AXDesktop" && app.bundleIdentifier == "com.apple.finder" {
@@ -181,13 +176,8 @@ class AccessibilityService {
                     continue
                 }
                 
-                var hiddenValue: AnyObject?
-                let isHidden = AXUIElementCopyAttributeValue(window, kAXHiddenAttribute as CFString, &hiddenValue) == .success &&
-                              (hiddenValue as? Bool == true)
-                
-                var minimizedValue: AnyObject?
-                let isMinimized = AXUIElementCopyAttributeValue(window, kAXMinimizedAttribute as CFString, &minimizedValue) == .success &&
-                                (minimizedValue as? Bool == true)
+                let isHidden = values[kAXHiddenAttribute] as? Bool == true
+                let isMinimized = values[kAXMinimizedAttribute] as? Bool == true
                 
                 // More permissive window inclusion logic
                 let isValidWindow = (cgWindowIDs.contains(windowID ?? 0) || // Either exists in CGWindow list
@@ -197,34 +187,15 @@ class AccessibilityService {
                                     subrole == "AXStandardWindow") // Or has standard window subrole
                 
                 if !isHidden && isValidWindow {
-                    // Get window position and size
-                    var positionValue: CFTypeRef?
-                    var sizeValue: CFTypeRef?
                     var position: CGPoint?
                     var size: CGSize?
-                    
-                    // Safely get position
-                    if AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &positionValue) == .success,
-                       let posRef = positionValue {
-                        // Check if it's an AXValue and has the right type
-                        if CFGetTypeID(posRef) == AXValueGetTypeID() {
-                            var point = CGPoint.zero
-                            if AXValueGetValue(posRef as! AXValue, .cgPoint, &point) {
-                                position = point
-                            }
-                        }
+                    if let value = values[kAXPositionAttribute], CFGetTypeID(value) == AXValueGetTypeID() {
+                        var point = CGPoint.zero
+                        if AXValueGetValue(value as! AXValue, .cgPoint, &point) { position = point }
                     }
-                    
-                    // Safely get size
-                    if AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeValue) == .success,
-                       let sizeRef = sizeValue {
-                        // Check if it's an AXValue and has the right type
-                        if CFGetTypeID(sizeRef) == AXValueGetTypeID() {
-                            var windowSize = CGSize.zero
-                            if AXValueGetValue(sizeRef as! AXValue, .cgSize, &windowSize) {
-                                size = windowSize
-                            }
-                        }
+                    if let value = values[kAXSizeAttribute], CFGetTypeID(value) == AXValueGetTypeID() {
+                        var windowSize = CGSize.zero
+                        if AXValueGetValue(value as! AXValue, .cgSize, &windowSize) { size = windowSize }
                     }
                     
                     Logger.debug("Adding window: '\(title)' ID: \(windowID ?? 0) role: \(role ?? "none") subrole: \(subrole ?? "none") minimized: \(isMinimized) position: \(position?.debugDescription ?? "unknown") size: \(size?.debugDescription ?? "unknown")")
@@ -240,7 +211,9 @@ class AccessibilityService {
                         position: position,
                         size: size,
                         // Position and size were read just above; no second query.
-                        bounds: position.flatMap { origin in size.map { CGRect(origin: origin, size: $0) } }
+                        bounds: position.flatMap { origin in size.map { CGRect(origin: origin, size: $0) } },
+                        isMinimized: isMinimized,
+                        isMain: values[kAXMainAttribute] as? Bool == true
                     )
                     windows.append(windowInfo)
                 } else {
