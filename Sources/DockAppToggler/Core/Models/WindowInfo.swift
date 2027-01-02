@@ -12,6 +12,9 @@ struct WindowInfo: @unchecked Sendable {
     var position: CGPoint?
     var size: CGSize?
     var bounds: CGRect?
+    /// State when the window was listed; nil if it was not read.
+    var isMinimized: Bool?
+    var isMain: Bool?
     
     init(window: AXUIElement, 
          name: String, 
@@ -21,7 +24,9 @@ struct WindowInfo: @unchecked Sendable {
          bundleIdentifier: String? = nil,
          position: CGPoint? = nil,
          size: CGSize? = nil,
-         bounds: CGRect? = nil) {
+         bounds: CGRect? = nil,
+         isMinimized: Bool? = nil,
+         isMain: Bool? = nil) {
         self.window = window
         self.name = name
         self.cgWindowID = cgWindowID
@@ -31,5 +36,7 @@ struct WindowInfo: @unchecked Sendable {
         self.position = position
         self.size = size
         self.bounds = bounds
+        self.isMinimized = isMinimized
+        self.isMain = isMain
     }
 } 
