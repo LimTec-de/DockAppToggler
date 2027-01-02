@@ -746,9 +746,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
             withheldPress = nil
             Task { leftMouseReleased(release, at: location) }
             return release == .click
-        case .rightMouseUp:
-            rightMouseReleased()
-            return false
         default:
             return false
         }
@@ -772,7 +769,8 @@ class DockWatcher: NSObject, NSMenuDelegate {
         let lastTime = isTouchpadClick ? lastTouchpadClickTime : lastClickTime
         let debounceInterval = isTouchpadClick ? touchpadClickDebounceInterval : clickDebounceInterval
 
-        guard currentTime - lastTime >= debounceInterval else {
+        // Presses that open the Dock's own menu always hide the chooser.
+        guard !isOurClick || currentTime - lastTime >= debounceInterval else {
             Logger.debug("Ignoring \(isTouchpadClick ? "touchpad" : "mouse") click - too soon after previous (\(currentTime - lastTime)s)")
             skipNextClickProcessing = true
             return
@@ -819,21 +817,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
         menuBlocked = false
         lastClickedIconApp = nil
         processMouseMovement(at: location)
-    }
-
-    private func rightMouseReleased() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self else { return }
-            isMouseOverDock = false
-
-            if let chooser = windowChooser,
-               let app = lastHoveredApp,
-               let (hoveredApp, _, dockAnchor) = DockService.shared.findAppUnderMouse(),
-               hoveredApp == app {
-                chooser.updatePosition(dockAnchor)
-                chooser.window?.makeKeyAndOrderFront(nil)
-            }
-        }
     }
 
     // Add cleanup method for event tap resources
@@ -889,6 +872,12 @@ class DockWatcher: NSObject, NSMenuDelegate {
     
     @MainActor
     private func displayWindowSelector(for app: NSRunningApplication, at point: CGPoint, windows: [WindowInfo]) {
+        // Listing the windows of a hung app takes seconds, in which the Dock can open its menu.
+        guard !DockService.shared.isShowingMenu else {
+            makeWayForDockMenu()
+            return
+        }
+
         Logger.perf(
             "chooser",
             "display request app=\(app.localizedName ?? "Unknown") pid=\(app.processIdentifier) windows=\(windows.count) point=(\(Int(point.x)),\(Int(point.y)))"
@@ -1008,6 +997,10 @@ class DockWatcher: NSObject, NSMenuDelegate {
         if isOverDock {
             guard let (app, _, dockAnchor) = dockCheckResult else { return }
             dockHold.iconPoint = point
+            guard !DockService.shared.isShowingMenu else {
+                makeWayForDockMenu()
+                return
+            }
             
             // Update state once
             lastDockAccessTime = ProcessInfo.processInfo.systemUptime
@@ -1022,12 +1015,11 @@ class DockWatcher: NSObject, NSMenuDelegate {
 
             if shouldReloadWindows {
                 let windows = AccessibilityService.shared.listApplicationWindows(for: app)
-                displayWindowSelector(for: app, at: dockAnchor, windows: windows)
                 lastProcessedApp = app
                 lastProcessedWindows = windows
                 lastProcessedTime = currentTime
                 lastHoveredApp = app
-                currentApp = app
+                displayWindowSelector(for: app, at: dockAnchor, windows: windows)
             }
         } else {
             // Mouse not over dock or chooser
@@ -1051,6 +1043,12 @@ class DockWatcher: NSObject, NSMenuDelegate {
         }
     }
     
+    /// Hides the chooser and lets it return with the next movement after the Dock's menu has closed.
+    private func makeWayForDockMenu() {
+        lastProcessedApp = nil
+        dismissChooserAndThumbnail()
+    }
+
     @MainActor private func dismissChooserAndThumbnail() {
         guard windowChooser != nil else { return }
         Logger.perf(

@@ -11,8 +11,7 @@ enum Constants {
                                           (1 << CGEventType.leftMouseDown.rawValue) |
                                           (1 << CGEventType.leftMouseUp.rawValue) |
                                           (1 << CGEventType.leftMouseDragged.rawValue) |
-                                          (1 << CGEventType.rightMouseDown.rawValue) |
-                                          (1 << CGEventType.rightMouseUp.rawValue)
+                                          (1 << CGEventType.rightMouseDown.rawValue)
     }
 
     /// UI-related constants for layout and dimensions
