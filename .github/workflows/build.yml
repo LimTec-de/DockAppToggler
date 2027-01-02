@@ -52,20 +52,24 @@ jobs:
         # Resolve dependencies
         swift package resolve
         
-        # Build for Apple Silicon (arm64)
-        echo "Building for Apple Silicon (arm64)..."
-        swift build -c release -Xswiftc "-swift-version" -Xswiftc "6" --arch arm64
-        
-        # Build for Intel (x86_64)
-        echo "Building for Intel (x86_64)..."
-        swift build -c release -Xswiftc "-swift-version" -Xswiftc "6" --arch x86_64
+        # Newer toolchains write every architecture to the same products folder,
+        # so keep each binary before the next build overwrites it.
+        SWIFT_BUILD=(swift build -c release -Xswiftc "-swift-version" -Xswiftc "6")
+        for ARCH in arm64 x86_64; do
+          echo "Building for $ARCH..."
+          "${SWIFT_BUILD[@]}" --arch "$ARCH"
+          PRODUCTS_DIR=$("${SWIFT_BUILD[@]}" --arch "$ARCH" --show-bin-path)
+          mkdir -p ".build/universal/$ARCH"
+          cp "$PRODUCTS_DIR/DockAppToggler" ".build/universal/$ARCH/DockAppToggler"
+          lipo ".build/universal/$ARCH/DockAppToggler" -verify_arch "$ARCH"
+        done
         
         # Create universal binary
         echo "Creating universal binary..."
         mkdir -p .build/universal/release
         lipo -create \
-          .build/arm64-apple-macosx/release/DockAppToggler \
-          .build/x86_64-apple-macosx/release/DockAppToggler \
+          .build/universal/arm64/DockAppToggler \
+          .build/universal/x86_64/DockAppToggler \
           -output .build/universal/release/DockAppToggler
         
         # Copy universal binary
