@@ -213,9 +213,11 @@ class DockWatcher: NSObject, NSMenuDelegate {
     
     // Add properties to track last processed app and its windows
     private var lastProcessedApp: NSRunningApplication?
-    private var lastProcessedWindows: [WindowInfo]?
     private var lastProcessedTime: TimeInterval = 0
-    private let windowsCacheTimeout: TimeInterval = 15.0  // Cache windows for 2 seconds
+    private let windowsCacheTimeout: TimeInterval = 15.0
+    private let windowLists = WindowLists()
+    /// The hovered app, whose chooser opens or changes as soon as its windows are known.
+    private var awaitedChooser: (app: NSRunningApplication, anchor: CGPoint)?
     
     // Add new properties
     //private var historyController: WindowHistoryController?
@@ -229,6 +231,9 @@ class DockWatcher: NSObject, NSMenuDelegate {
     override init() {
         super.init()
         windowChooser = nil
+        windowLists.onUpdate = { [weak self] app, windows in self?.windowsListed(for: app, windows) }
+        // The first contact with an app is the slowest.
+        NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.forEach(windowLists.refresh)
         setupEventTap()
         setupNotifications()
         setupDockMenuTracking()
@@ -282,7 +287,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
         // which is the slow part the user notices.
         if aggressive {
             lastProcessedApp = nil
-            lastProcessedWindows = nil
             lastProcessedTime = 0
         }
 
@@ -777,6 +781,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
         }
 
         menuBlocked = true
+        awaitedChooser = nil
         lastClickedIconApp = app
         windowChooser?.chooserView?.thumbnailView?.hideThumbnail()
         windowChooser?.close()
@@ -863,7 +868,6 @@ class DockWatcher: NSObject, NSMenuDelegate {
                 if isTrackedChooser || hasStaleReference || self.windowChooser == nil {
                     self.windowChooser = nil
                     self.lastProcessedApp = nil
-                    self.lastProcessedWindows = nil
                     self.lastProcessedTime = 0
                 }
             }
@@ -872,7 +876,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
     
     @MainActor
     private func displayWindowSelector(for app: NSRunningApplication, at point: CGPoint, windows: [WindowInfo]) {
-        // Listing the windows of a hung app takes seconds, in which the Dock can open its menu.
+        // The windows of a hung app arrive seconds later, when the Dock may already show its menu.
         guard !DockService.shared.isShowingMenu else {
             makeWayForDockMenu()
             return
@@ -1008,18 +1012,18 @@ class DockWatcher: NSObject, NSMenuDelegate {
             cleanupTimer?.invalidate()
             
             // Check if windows need reloading using cached values
-            let shouldReloadWindows = app != lastProcessedApp || 
-                                    (lastProcessedWindows?.isEmpty ?? true) ||
-                                    (currentTime - lastProcessedTime) > windowsCacheTimeout ||
-                                    (lastProcessedApp?.bundleIdentifier != app.bundleIdentifier)
-
-            if shouldReloadWindows {
-                let windows = AccessibilityService.shared.listApplicationWindows(for: app)
+            let isNewApp = app != lastProcessedApp
+            if isNewApp || currentTime - lastProcessedTime > windowsCacheTimeout {
                 lastProcessedApp = app
-                lastProcessedWindows = windows
                 lastProcessedTime = currentTime
                 lastHoveredApp = app
-                displayWindowSelector(for: app, at: dockAnchor, windows: windows)
+                awaitedChooser = (app, dockAnchor)
+                windowLists.refresh(app)
+                if isNewApp, let windows = windowLists.lastKnown(for: app) {
+                    displayWindowSelector(for: app, at: dockAnchor, windows: windows)
+                } else if isNewApp {
+                    dismissPreviousChooser(whileWaitingFor: app)
+                }
             }
         } else {
             // Mouse not over dock or chooser
@@ -1031,11 +1035,11 @@ class DockWatcher: NSObject, NSMenuDelegate {
                 isMouseOverDock = false
                 lastHoveredApp = nil
                 lastProcessedApp = nil
-                lastProcessedWindows = nil
                 lastProcessedTime = 0
                 
                 updateHistoryTracking(mouseLocation: mouseLocation)
 
+                awaitedChooser = nil
                 dismissChooserAndThumbnail()
             } else {
                 updateHistoryTracking(mouseLocation: mouseLocation)
@@ -1043,8 +1047,22 @@ class DockWatcher: NSObject, NSMenuDelegate {
         }
     }
     
+    private func windowsListed(for app: NSRunningApplication, _ windows: [WindowInfo]) {
+        guard let awaitedChooser, awaitedChooser.app == app, !menuBlocked else { return }
+        displayWindowSelector(for: app, at: awaitedChooser.anchor, windows: windows)
+    }
+
+    /// The chooser of the previous app stays for a moment, so that it can move on instead of closing and reopening.
+    private func dismissPreviousChooser(whileWaitingFor app: NSRunningApplication) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self, awaitedChooser?.app == app, windowLists.isLoading(app), currentApp != app else { return }
+            dismissChooserAndThumbnail()
+        }
+    }
+
     /// Hides the chooser and lets it return with the next movement after the Dock's menu has closed.
     private func makeWayForDockMenu() {
+        awaitedChooser = nil
         lastProcessedApp = nil
         dismissChooserAndThumbnail()
     }
@@ -1523,6 +1541,7 @@ class DockWatcher: NSObject, NSMenuDelegate {
     
     // Add force cleanup method
     @MainActor private func forceCleanupWindowChooser() {
+        awaitedChooser = nil
         if let chooser = windowChooser {
             chooser.prepareForReuse()
             chooser.close()

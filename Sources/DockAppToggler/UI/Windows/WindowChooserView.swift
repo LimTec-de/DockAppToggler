@@ -484,7 +484,6 @@ class WindowChooserView: NSView {
     }
 
     private func setHoveredRow(_ tag: Int?) {
-        // Reading a window's position takes time, so it waits until its buttons show.
         if let tag { updateSideButtons(at: tag) }
         for button in closeButtons + hideButtons { button.isRowHovered = button.tag == tag }
         for button in sideButtons { button.isHidden = button.tag != tag }
@@ -953,8 +952,8 @@ class WindowChooserView: NSView {
 
     private func updateSideButtons(at index: Int) {
         let rowButtons = sideButtons.filter { $0.tag == index }
-        guard !rowButtons.isEmpty, let window = options[safe: index]?.window else { return }
-        let frame = getWindowFrame(window)
+        guard !rowButtons.isEmpty, let windowInfo = options[safe: index] else { return }
+        let frame = windowInfo.bounds ?? getWindowFrame(windowInfo.window)
         for button in rowButtons {
             let (symbol, label, isActive) = switch button.action {
             case #selector(moveWindowLeft(_:)):
@@ -1099,11 +1098,26 @@ class WindowChooserView: NSView {
     
     // Add new method to refresh all buttons
     private func refreshButtons(for window: AXUIElement, at index: Int) {
-        let minimized = isMinimized(window)
+        // The window may have moved since it was listed.
+        if options.indices.contains(index) { options[index].bounds = nil }
+        setMinimized(isMinimized(window), at: index)
+        if hoveredButtonTag == index { updateSideButtons(at: index) }
+    }
+
+    private func setMinimized(_ minimized: Bool, at index: Int) {
         minimizedStateByTag[index] = minimized
         hideButtons.first { $0.tag == index }?.kind = minimized ? .restore : .minimize
-        if hoveredButtonTag == index { updateSideButtons(at: index) }
         buttons.first { $0.tag == index }.map(applyStoredTextState)
+    }
+
+    /// Takes over the state of the same windows, listed again, without asking the app.
+    func updateStates(from windows: [WindowInfo]) {
+        options = windows
+        if let main = options.first(where: isMain) { topmostWindow = main.window }
+        for (index, windowInfo) in options.enumerated() where !windowInfo.isAppElement {
+            setMinimized(windowInfo.isMinimized ?? isMinimized(windowInfo.window), at: index)
+        }
+        if let hoveredButtonTag { updateSideButtons(at: hoveredButtonTag) }
     }
     
     private func isSnapped(_ windowFrame: CGRect, onLeft: Bool) -> Bool {

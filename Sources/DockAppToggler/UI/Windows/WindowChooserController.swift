@@ -403,6 +403,8 @@ class WindowChooserController: NSWindowController {
 
             if windowsChanged {
                 existingView.updateWindows(windows, forceNormalMode: true)
+            } else {
+                existingView.updateStates(from: sortedIncomingWindows)
             }
         } else {
             let newView = WindowChooserView(
